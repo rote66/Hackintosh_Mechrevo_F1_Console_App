@@ -1,0 +1,9 @@
+* text=auto
+*.command text eol=lf
+*.sh text eol=lf
+*.js text eol=lf
+*.dsl text eol=lf
+*.asl text eol=lf
+*.zip binary
+*.png binary
+*.icns binary
