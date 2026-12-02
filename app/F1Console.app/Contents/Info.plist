@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDisplayName</key><string>F1控制台</string>
+  <key>CFBundleDevelopmentRegion</key><string>en</string>
+  <key>CFBundleExecutable</key><string>F1Console</string>
+  <key>CFBundleIconFile</key><string>F1Console.icns</string>
+  <key>CFBundleIdentifier</key><string>local.mechrevo.F1Console</string>
+  <key>CFBundleName</key><string>F1控制台</string>
+  <key>CFBundleLocalizations</key>
+  <array>
+    <string>en</string>
+    <string>zh-Hans</string>
+    <string>zh-Hant</string>
+  </array>
+  <key>LSHasLocalizedDisplayName</key><true/>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>1.3.4</string>
+  <key>CFBundleVersion</key><string>1.3.4</string>
+  <key>LSMinimumSystemVersion</key><string>10.15</string>
+  <key>LSUIElement</key><false/>
+</dict>
+</plist>

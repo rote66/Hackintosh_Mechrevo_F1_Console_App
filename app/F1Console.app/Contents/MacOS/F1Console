@@ -1,0 +1,5 @@
+#!/bin/bash
+set -eu
+base="$(cd "$(dirname "$0")/../Resources" && pwd)"
+export F1_CONSOLE_RESOURCES="$base"
+exec /usr/bin/osascript -l JavaScript "$base/F1Console.js"

@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>F1控制台</title>
+  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="details.css">
+  <link rel="stylesheet" href="performance.css">
+  <link rel="stylesheet" href="color.css">
+  <script src="details.js" defer></script>
+  <script src="performance.js" defer></script>
+  <script src="color.js" defer></script>
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <div class="shell home-mode" id="appShell">
+    <aside class="sidebar" aria-label="主导航">
+      <nav class="primary-nav" id="primaryNav" aria-label="设置页面"></nav>
+    </aside>
+    <main class="main-area">
+      <section class="view" id="homeView" aria-labelledby="homeTitle">
+        <div class="home-heading">
+          <img src="assets/brand.png" alt="机械革命" class="home-brand-mark">
+          <h1 id="homeTitle">控制中心</h1>
+        </div>
+        <div class="category-grid" id="categoryGrid"></div>
+      </section>
+
+      <section class="view detail-view" id="detailView" hidden aria-labelledby="detailTitle">
+        <div class="detail-heading">
+          <h1 id="detailTitle"></h1>
+        </div>
+        <div class="detail-content" id="detailContent"></div>
+      </section>
+      <footer class="status-footer">
+        <div class="wave-line" aria-hidden="true"></div>
+        <div class="status-message" id="statusMessage" aria-live="polite" tabindex="0">等待设备连接</div>
+        <button class="reauthorize-button" id="reauthorizeButton" type="button" data-key="authorize" data-value="0" hidden>重新授权</button>
+      </footer>
+    </main>
+  </div>
+</body>
+</html>
