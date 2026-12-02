@@ -1,0 +1,140 @@
+// PH4TRX1 only. Merely loading the table never writes hardware.
+#ifdef F1_DUAL
+#define F1_SESSION
+#endif
+DefinitionBlock ("", "SSDT", 2, "F1", "F5Prof", 2)
+{
+    External (\_SB.INOU.ECRR, MethodObj)
+    External (\_SB.INOU.ECRW, MethodObj)
+    External (\_SB.AMW0, DeviceObj)
+    External (\_SB.AMW0.WMBC, MethodObj)
+#ifdef F1_SESSION
+    External (\_SB.AMW0.RKBC, MethodObj)
+#endif
+    External (\_SB.PC00.LPCB.EC0.XCIN, FieldUnitObj)
+#ifdef F1_DUAL
+    External (\_SB.PC00.LPCB.PS2K, DeviceObj)
+    Scope (\_SB.PC00.LPCB.PS2K) {
+        Method (RKAF, 1, Serialized) {
+            If (Arg0 && _OSI ("Darwin")) { \_SB.F5DG.TKEY (Zero) }
+        }
+#ifdef F1_RESTORE_F12
+        Method (RKAE, 1, Serialized) {
+            If (Arg0 && _OSI ("Darwin")) { \_SB.F5DG.TKEY (One) }
+        }
+#endif
+    }
+#endif
+    Scope (\_SB)
+    {
+        Device (F5DG)
+        {
+            Name (_HID, "FIV0001")
+            Method (_STA, 0) { If (_OSI ("Darwin")) { Return (0x0F) } Return (Zero) }
+            // Layout: mode, PL1, PL2, F00..F0F, F11..F2F (not F10).
+            Name (GMNG, Buffer () {
+                0x00,0x3C,0x3C,0x36,0x3C,0x41,0x46,0x49,0x4B,0x4D,0x4F,0x51,
+                0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0x2D,0x39,0x40,0x42,0x48,
+                0x4A,0x4C,0x4E,0x50,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0x00,0x32,
+                0x3C,0x46,0x64,0x78,0x8C,0xA0,0xAA,0xC8,0xC8,0xC8,0xC8,0xC8,0xC8,0xC8
+            })
+            Name (OFFC, Buffer () {
+                0xA0,0x1E,0x28,0x36,0x3C,0x41,0x46,0xFF,0xFF,0xFF,0xFF,0xFF,
+                0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0x2D,0x39,0x40,0x42,0xFF,
+                0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0x00,0x32,
+                0x3C,0x46,0x64,0x64,0x64,0x64,0x64,0x64,0x64,0x64,0x64,0x64,0x64,0x64
+            })
+            Name (GLOW, Buffer () { 0x00,0x23,0x3C,0x36,0x3C,0x41,0x46,0x49,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0x2D,0x39,0x40,0x42,0x48,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0x00,0x32,0x3C,0x46,0x64,0x78,0x78,0x78,0x78,0x78,0x78,0x78,0x78,0x78,0x78,0x78 })
+            Name (GMED, Buffer () { 0x00,0x32,0x3C,0x36,0x3C,0x41,0x46,0x49,0x4B,0x4D,0x4F,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0x2D,0x39,0x40,0x42,0x48,0x4A,0x4C,0x4E,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0x00,0x32,0x3C,0x46,0x64,0x78,0x8C,0xA0,0xAA,0xAA,0xAA,0xAA,0xAA,0xAA,0xAA,0xAA })
+            Name (OLOW, Buffer () { 0xA0,0x14,0x28,0x36,0x3C,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0x2D,0x39,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0x00,0x32,0x3C,0x3C,0x3C,0x3C,0x3C,0x3C,0x3C,0x3C,0x3C,0x3C,0x3C,0x3C,0x3C,0x3C })
+            Name (OHIG, Buffer () { 0xA0,0x28,0x28,0x36,0x3C,0x41,0x46,0x49,0x4B,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0x2D,0x39,0x40,0x42,0x48,0x4A,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0x00,0x32,0x3C,0x46,0x64,0x78,0x8C,0x8C,0x8C,0x8C,0x8C,0x8C,0x8C,0x8C,0x8C,0x8C })
+            Method (ADDR, 1)
+            {
+                If (Arg0 == 0) { Return (0x0751) }
+                If (Arg0 == 1) { Return (0x0783) }
+                If (Arg0 == 2) { Return (0x0784) }
+                If (Arg0 < 19) { Return (0x0F00 + (Arg0 - 3)) }
+                Return (0x0F11 + (Arg0 - 19))
+            }
+            Method (SAFE, 0, Serialized)
+            {
+#ifndef F1_DUAL
+                If (!\_SB.PC00.LPCB.EC0.XCIN) { Return (Zero) }
+#endif
+                Local0 = \_SB.INOU.ECRR (0x07C5)
+                // Neither the thermal-protection bypass nor independent fan control.
+                If ((Local0 <= 0xFF) && ((Local0 & 0x90) == Zero)) { Return (One) }
+                Return (Zero)
+            }
+#ifdef F1_SESSION
+            #include "session/session.asl"
+            #include "Hardware.asl"
+#else
+            // Compare-and-set a single byte between the two recorded OEM values.
+            // No arbitrary offset, thermal-protection bit or arbitrary value is accepted.
+            Method (STEP, 2, Serialized)
+            {
+                If ((Arg0 >= 50) || (Arg1 > One) || !SAFE ()) { Return (Zero) }
+                Local0 = ADDR (Arg0)
+                Local1 = DerefOf (GMNG [Arg0])
+                Local2 = DerefOf (OFFC [Arg0])
+                If (Arg1 == Zero) { Local3 = Local1 Local1 = Local2 Local2 = Local3 }
+                If (\_SB.INOU.ECRR (Local0) != Local1) { Return (Zero) }
+                If (Local1 != Local2) { \_SB.INOU.ECRW (Local0, Local2) }
+                If (\_SB.INOU.ECRR (Local0) == Local2) { Return (One) }
+                Return (Zero)
+            }
+#endif
+            Method (SNAP, 0, Serialized)
+            {
+                Local0 = Buffer (50) {}
+                For (Local1 = Zero, Local1 < 50, Local1++)
+                {
+                    Local2 = ADDR (Local1)
+                    Local3 = \_SB.INOU.ECRR (Local2)
+                    If (Local3 > 0xFF) { Return (Buffer (1) {}) }
+                    Local0 [Local1] = Local3
+                }
+                Return (Local0)
+            }
+            Method (MODE, 0, Serialized)
+            {
+                Local0 = SNAP ()
+                Sleep (20)
+                If (Local0 != SNAP ()) { Return (Zero) }
+                If (Local0 == GMNG) { Return (One) }
+                If (Local0 == OFFC) { Return (2) }
+                Return (Zero)
+            }
+        }
+    }
+    Scope (\_SB.AMW0)
+    {
+        Method (F5BC, 3, Serialized)
+        {
+#ifdef F1_DUAL
+            // Consume only the OEM airplane notification on macOS.
+            If (_OSI ("Darwin") && (Arg0 == Zero) && (Arg1 == 3)) {
+                \_SB.F5DG.WKEY = Arg2
+                \_SB.F5DG.WCNT++
+                If (Arg2 == 4) { \_SB.F5DG.TKEY (One) }
+                If (Arg2 == 5) { \_SB.F5DG.TKEY (2) }
+                If (Arg2 == 0xA4) {
+                    \_SB.F5DG.FCNT++
+                    Notify (\_SB.F5DG, 0x80)
+                    Return (Zero)
+                }
+            }
+#endif
+            Local0 = WMBC (Arg0, Arg1, Arg2)
+            If (_OSI ("Darwin") && (Arg0 == Zero) && (Arg1 == 3) && (Arg2 == 0xB0))
+            {
+#ifdef F1_SESSION
+                \_SB.F5DG.BCNT++
+#endif
+                Notify (\_SB.F5DG, 0x80)
+            }
+            Return (Local0)
+        }
+    }
+}
