@@ -1,0 +1,413 @@
+"""Test the transition engine and supplied resident AML with a simulated EC."""
+import itertools
+import hashlib
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+here = Path(__file__).resolve().parent
+dsl = (here.parent / 'src/SSDT-F5READ.dsl').read_text()
+driver = (here.parent / 'src/session/Driver.cpp').read_text()
+service = (here.parent / 'src/resident/Service.inc').read_text()
+coordinator = (here.parent / 'src/resident/PresetApply.hpp').read_text()
+assert 'F1ConsoleCommand' in driver and 'F1ConsoleValue' in driver
+assert 'F1ConsoleVersion' in service and 'F1ConsoleCapabilities' in service
+assert 'value==20?f1::Mode::zen20' in service and 'value==30?f1::Mode::zen30' in service and 'value==40?f1::Mode::zen40' in service
+assert 'value==0?f1::Mode::perfLow' in service and 'value==1?f1::Mode::perfMed' in service and 'f1::Mode::perfHigh' in service
+assert 'F1ConsoleProfileEntry' in service and 'mode==f1::Mode::empty80?"empty80"' in service
+assert 'mode==f1::Mode::emptyA0?"emptyA0"' in service
+assert 'setProperty("F1ConsoleBoost",static_cast<uint64_t>(boost?1:0),32)' in service
+assert 'if (mode==f1::Mode::coldStart)' in service
+assert 'setProperty("F1ConsoleProfileEntry","cold-start")' in service
+assert 'F1ConsoleColdStart' in service
+assert 'F1ConsoleColdStart' in service and 'CBEG' in driver and 'CCTX' in driver and 'CCHK' in driver
+session_source = (here.parent / 'src/session/Session.hpp').read_text()
+assert 'ramHi==v.ramHi' in session_source
+session_aml_source = (here.parent / 'src/session/session.asl').read_text()
+assert re.search(r'Name \(RVER,\s*19\)', session_aml_source)
+assert 'Method (F1PR, 0, Serialized)' in session_aml_source
+assert 'ECRW (0x7C5, Zero)' in session_aml_source
+assert 'ECRR (0xF10)' in session_aml_source
+assert 'recoverFanProtection' in driver and 'evaluateInteger("F1PR"' in driver
+assert 'F1ConsoleFanProtectionRecovery' in service
+assert all(f'"{state}"' in (here.parent / 'src/resident/Resident.hpp').read_text()
+           for state in ('idle','attempted','refused','readback-failed','verified'))
+assert 'F1ConsoleBoost",static_cast<uint64_t>(boost?1:0)' in service
+assert 'preset:0,1,2,3,4,5' in service
+preset_driver = driver.split('if (!strcmp(command,"preset"))', 1)[1].split('const bool hardware', 1)[0]
+assert 'applyExplicitPreset(value' in preset_driver
+assert 'residentConsoleSet(preset.command,preset.value)' in preset_driver
+assert 'FirmwarePowerModeWrite().set(' in preset_driver
+assert driver.count('FirmwarePowerModeWrite().set(')==2
+assert 'FirmwarePowerModeWrite' not in service
+assert coordinator.index('applyEc(preset)') < coordinator.index('verifyEc(preset)') < coordinator.index('writeFirmware(')
+assert 'ec-failed' in coordinator
+assert 'F1ConsolePresetRequest' in preset_driver and '"pending"' in preset_driver
+def profile(key):
+    return bytes(int(s, 0) for s in re.search(r'Name \('+key+r', Buffer \(\) \{([^}]+)', dsl)[1].split(','))
+
+office, gaming = profile('OFFC'), profile('GMNG')
+console_profiles = {
+    ('performance', 0): profile('GLOW'),
+    ('performance', 1): profile('GMED'),
+    ('performance', 2): gaming,
+    ('zen_db', 20): profile('OLOW'),
+    ('zen_db', 30): office,
+    ('zen_db', 40): profile('OHIG'),
+}
+expected_hashes = {
+    ('performance', 0): 'AA83CD1AA32A678698955394F4D3B8F1B5EEBCDC790578366E954A2F15DBC4AC',
+    ('performance', 1): 'EFAB6C8538A58EA629170DC3385E1865C8D552B50174D83D1E25E8AE58C7E1BF',
+    ('zen_db', 20): 'C360A3630AE0264B1607713316EC99413BD14C41DC62933533BB2E2FCF24267E',
+    ('zen_db', 40): 'EA42D4BD5E08C34C30DABF8AE0B477E2D30064A19C5AEFF31A11B980283780A1',
+}
+for key, digest in expected_hashes.items():
+    assert hashlib.sha256(console_profiles[key]).hexdigest().upper() == digest
+assert all(len(v)==50 for v in console_profiles.values())
+assert len({v for v in console_profiles.values()}) == 6
+assert all(v[0] in (0, 0xA0) for v in console_profiles.values())
+empty80, empty00, emptyA0 = bytes([128])+bytes(49), bytes(50), bytes([0xA0])+bytes(49)
+cold_start = bytes([0x80,0x3C,0x3C])+bytes(47)
+cold_start00 = bytes([0x00,0x3C,0x3C])+bytes(47)
+cold_zen = bytes([0xA0,0x1e,0x28])+bytes(47)
+zen_oem = bytes.fromhex('A01E28000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000011000323209690928')
+report_sample = '126C010000803C3C00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000012201'
+cold00_sample = '126C010000003C3C00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000012201'
+cold00_mark = '1201006C3C3C3C0000000000'
+a0_sample = '126C000000A0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000002201'
+a0_battery_sample = '126C000000A0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000002200'
+a0_mark = '1200A06C0000000000000000'
+def image(v,gate,ram,ram_hi=0x22):
+    return bytes([0x12,0x6c,gate,0,ram])+v+bytes([ram,ram_hi,gate,0x22,1])
+def markers(v):
+    return bytes((v[0],v[2],v[5],v[1],v[6],v[7],v[7],0,v[8],v[9],v[54],0))
+assert image(cold_start,1,0,0)==bytes.fromhex(report_sample)
+assert len(cold00_sample)==120 and len(bytes.fromhex(cold00_sample))==60
+assert len(cold00_mark)==24 and len(bytes.fromhex(cold00_mark))==12
+assert image(cold_start00,1,0,0)==bytes.fromhex(cold00_sample)
+assert markers(bytes.fromhex(cold00_sample))==bytes.fromhex(cold00_mark)
+assert len(a0_sample)==120 and len(bytes.fromhex(a0_sample))==60
+assert len(a0_mark)==24 and len(bytes.fromhex(a0_mark))==12
+assert image(emptyA0,0,0,0)==bytes.fromhex(a0_sample)
+assert markers(bytes.fromhex(a0_sample))==bytes.fromhex(a0_mark)
+assert bytes.fromhex(a0_battery_sample)==bytes.fromhex(a0_sample)[:-1]+b'\0'
+assert markers(bytes.fromhex(a0_battery_sample))==bytes.fromhex(a0_mark)
+assert (bytes.fromhex(a0_sample)[2],bytes.fromhex(a0_sample)[4],bytes.fromhex(a0_sample)[56],
+        bytes.fromhex(a0_sample)[57],bytes.fromhex(a0_sample)[58],bytes.fromhex(a0_sample)[59])==(0,0,0,0,0x22,1)
+args=sys.argv[1:]
+rescue_f12='--rescue-f12' in args
+if rescue_f12:
+    args.remove('--rescue-f12')
+engine_only=args==['--engine-only']
+if not engine_only:
+    if len(args) not in (2, 3):
+        sys.exit('usage: test-session.py --engine-only | IASL ACPIEXEC [--rescue-f12] [SSDT-F1-PROFILE.aml]')
+    iasl, acpiexec = args[:2]
+    table=(Path(args[2]) if len(args)==3 else here.parent/'build/SSDT-F1-PROFILE.aml').resolve(strict=True)
+    keymap = table.with_name('SSDT-F1-PWRB.aml').read_bytes()
+    # The OEM touchpad chord is always mapped; Ctrl+Win+F12 is opt-in.
+    assert bytes.fromhex('ffff027c00ff00410176') in keymap and b'e07c=e0ff' in keymap
+    f12_macro=bytes.fromhex('ffff027b00ff00410158')
+    if rescue_f12:
+        assert f12_macro in keymap and b'e07b=e0fe' in keymap
+        assert b'RKAE' in table.read_bytes()
+    else:
+        assert f12_macro not in keymap and b'e07b=e0fe' not in keymap
+        assert b'RKAE' not in table.read_bytes()
+
+def simulated_aml(d,empty,ram_hi,battery,cold=False,cold_target=None,cold_boost=False,zen_failure=False):
+    cold_origin=empty if cold else cold_start
+    zen=cold and empty==cold_zen
+    # Include a read/write spy behind the same OEM methods as the production DSDT.
+    source=r'''DefinitionBlock ("", "DSDT", 2, "F1", "F5Sim", 1) {
+Scope (\_SB) {
+Device (PC00) { Name (_HID,"FIV0002") Device (LPCB) { Name (_ADR,0)
+ Device (PS2K) { Name (_HID,"MSFT0001") }
+ Device (EC0) { Name (_HID,"FIV0003") OperationRegion (TEST,SystemMemory,0x2000,1)
+ Method (XQ79,0) {} Method (XQ7A,0) {}
+ Field(TEST,ByteAcc,NoLock,Preserve){XCIN,1} } } }
+Device (INOU) { Name (_HID,"FIV0004") Name (ERAM,Buffer(4096){}) Name (NWRT,Zero)
+ Name (DROP,Zero) Method (INJT,2) { ERAM[Arg0]=Arg1 Return(One) }
+ Method (FAIL,0) { DROP=One Return(One) }
+ Method (RSTN,0) { NWRT=Zero Return(Zero) }
+ Method (ECRR,1) { Return (DerefOf (ERAM[Arg0])) }
+ Method (ECRW,2) { NWRT++ If (!DROP) { ERAM[Arg0]=Arg1 } Return(Arg1) }
+}
+Device (AMW0) { Name (_HID,"FIV0005") Name (BAD0,Zero) Name (BAD1,Zero)
+ Method (RKBC,2) { If (BAD0) { Return(Buffer(2){0xFE,0xFE}) }
+ Local0=Buffer(2){0,0x22}
+ If (Arg0==0x40 && Arg1==7) { Local0[0]=\_SB.INOU.ECRR(0x740) Local0[1]=\_SB.INOU.ECRR(0x741) }
+ ElseIf (Arg0==0x51 && Arg1==7) { Local0[0]=\_SB.INOU.ECRR(0x751) Local0[1]=\_SB.INOU.ECRR(0x78E) }
+ ElseIf (Arg0==0x83 && Arg1==7) { Local0[0]=\_SB.INOU.ECRR(0x783) Local0[1]=\_SB.INOU.ECRR(0x784) }
+ ElseIf (Arg0==0x84 && Arg1==7) { Local0[0]=\_SB.INOU.ECRR(0x784) Local0[1]=Zero }
+ ElseIf (Arg0==Zero && Arg1==0x0F) { Local0[0]=\_SB.INOU.ECRR(0xF00) Local0[1]=\_SB.INOU.ECRR(0xF01) }
+ ElseIf (Arg0==0x2F && Arg1==0x0F) { Local0[0]=\_SB.INOU.ECRR(0xF2F) Local0[1]=Zero }
+ ElseIf (Arg0==0xC6 && Arg1==7) { Local0[0]=\_SB.INOU.ECRR(0x7C6) Local0[1]=\_SB.INOU.ECRR(0x7C7) }
+ ElseIf (Arg0==0x41 && Arg1==7) { Local0[0]=\_SB.INOU.ECRR(0x741) Local0[1]=\_SB.INOU.ECRR(0x742) }
+ Else { Local0[0]=\_SB.INOU.ECRR(Arg0+(Arg1<<8)) }
+ If (BAD1==1 && Arg0==0x51 && Arg1==7) { Local1=DerefOf(Local0[0]) Local0[0]=Local1|0x80 }
+ If (BAD1==2 && Arg0==0x51 && Arg1==7) { Local0[1]=0x6D }
+ Return(Local0) }
+ Name (FWCT,Zero) Method (WMBC,3) { FWCT++ Return(Arg2) } }
+External (\_SB.F5DG.SCAS,MethodObj) External (\_SB.F5DG.GATE,MethodObj)
+External (\_SB.F5DG.CTXT,MethodObj) External (\_SB.F5DG.COOL,MethodObj)
+External (\_SB.F5DG.MARK,MethodObj) External (\_SB.F5DG.OWND,IntObj)
+External (\_SB.F5DG.KEYS,MethodObj)
+External (\_SB.F5DG.F1OC,MethodObj)
+Method (ZOEM,0) { Return (\_SB.F5DG.F1OC()==Buffer(60){OEMBYTES}) }
+Method (KVAL,0) { Local0=\_SB.F5DG.KEYS() CreateQWordField(Local0,0,KLOW) Return(KLOW) }
+Method (WVAL,0) { Local0=\_SB.F5DG.KEYS() CreateQWordField(Local0,8,KHIG) Return(KHIG) }
+Method (INIT,0) { \_SB.PC00.LPCB.EC0.XCIN=One \_SB.INOU.ERAM[0x740]=0x12 \_SB.INOU.ERAM[0x78E]=0x6C
+ \_SB.INOU.ERAM[0x742]=0x22 \_SB.INOU.ERAM[0x7C7]=RAMHI
+ \_SB.INOU.ERAM[0x751]=STARTMODE Return(\_SB.INOU.NWRT) }
+Method (TIME,0) { \_SB.AMW0.BAD0=One Local0=\_SB.F5DG.GATE(One) \_SB.AMW0.BAD0=Zero Return(Local0) }
+Method (DCON,1) { \_SB.PC00.LPCB.EC0.XCIN=Arg0 Return(One) }
+Method (PROT,1) { \_SB.INOU.ERAM[0x7C5]=Arg0 Return(One) }
+Method (MMRK,1) { \_SB.AMW0.BAD1=Arg0 Return(One) }
+Method (FOWN,1) { \_SB.F5DG.OWND=Arg0 Return(One) }
+Method (SELR,1) { \_SB.INOU.ERAM[0x751]=Arg0 Return(One) }
+External (\_SB.PC00.LPCB.PS2K.RKAF,MethodObj)
+Method (TPKY,1) { \_SB.PC00.LPCB.PS2K.RKAF(Arg0) Return(One) }
+''' + (r'''External (\_SB.PC00.LPCB.PS2K.RKAE,MethodObj)
+Method (F12K,1) { \_SB.PC00.LPCB.PS2K.RKAE(Arg0) Return(One) }
+''' if rescue_f12 else '') + r'''Method (CMPR,1) { Local0=\_SB.F5DG.CTXT()
+'''
+    if cold:
+        init = r'\_SB.INOU.ERAM[0x751]=STARTMODE Return(\_SB.INOU.NWRT) }'
+        initial={0x751:empty[0],0x741:1,0x783:empty[1],0x784:empty[2]}
+        if zen:
+            initial.update({0x7c5:0x10,0x75b:50,0x75c:50,0x464:9,0x465:0x69,0x46c:9,0x46b:0x28})
+        cold_init=' '.join(rf'\_SB.INOU.ERAM[0x{a:X}]={v}' for a,v in initial.items())+r' Return(\_SB.INOU.NWRT) }'
+        assert init in source
+        source=source.replace(init,cold_init)
+    source=source.replace('STARTMODE',str(empty[0])).replace('RAMHI',str(ram_hi)).replace('OEMBYTES',','.join(map(str,zen_oem)))
+    console_values=list(console_profiles.values())
+    cases=[image(v,g,r,ram_hi) for v,g,r in [(empty,0,0),(office,1,4),(gaming,1,4),(empty,1,0)] + [(v,1,4) for v in console_values]]
+    if cold:
+        if battery or (cold_boost and cold_target is not None) or (not cold_boost and cold_target not in console_values):
+            raise ValueError('cold AML checks require an AC target profile')
+        cases[0]=image(cold_origin,1,0,0)
+        cases += [image(bytes([v[0]|0x40])+v[1:],1,4,ram_hi) for v in console_values]
+        cases += [image(bytes([cold_origin[0]|0x40])+cold_origin[1:],1,0,0)]
+        if zen:
+            cases.append(cases[0][:3]+b'\x10'+cases[0][4:])
+    if battery:
+        source=source.replace('XCIN=One','XCIN=Zero')
+        cases=[v[:-1]+b'\0' for v in cases]
+    for i,v in enumerate(cases):
+        source+=f'If (Arg0=={i}) {{ Local1=Buffer(60){{'+','.join(map(str,v))+'} '
+        source+='Local3=Buffer(12){'+','.join(map(str,markers(v)))+'} If (Local0==Local1 && \\_SB.F5DG.MARK()==Local3) { Return(One) } }\n'
+    source+='Return(Zero) } } }'
+    path=d/'mock.dsl'; path.write_text(source)
+    subprocess.run([iasl,str(path)],cwd=d,check=True,stdout=subprocess.DEVNULL)
+    steps=[]
+    def check(cmd,expect=1):
+        steps.append((r'execute \_SB.'+cmd,expect))
+    def cas(i,a,b,expected=1):
+        check(f'F5DG.SCAS 0x{i:X} 0x{a:X} 0x{b:X}',expected)
+    def fan(raw,ok=1):
+        check(f'F5DG.FANB 0x{raw:X}',ok)
+    check('INIT',0);check('F5DG.RVER',19);check('CMPR '+('17' if zen else '0'));check('TIME',0);check('INOU.NWRT',0)
+    supply=0 if battery else 1
+    if cold:
+        check('DCON 0');check('F5DG.GATE 1',0);check('F5DG.CBEG '+f'0x{cold_origin[0]:02X}',0)
+        check('DCON 1');check('F5DG.GATE 2',0)
+        check('PROT 0x10');check('F5DG.CBEG '+f'0x{cold_origin[0]:02X}',0);check('PROT 0')
+        if zen:
+            check('F5DG.ZRDY',0);check('F5DG.CBEG 0xA0',0);check('PROT 0x10')
+            check('ZOEM');check('F5DG.ZRDY')
+            check('DCON 0');check('F5DG.ZREC',0);check('DCON 1')
+            check('MMRK 2');check('F5DG.ZREC',0);check('MMRK 0')
+            check('FOWN 1');check('F5DG.ZREC',0);check('FOWN 0')
+            for addr,wrong,right in ((0x741,0x21,1),(0x7c5,0x90,0x10),(0x7c6,4,0),
+                (0xf10,1,0),(0xf12,1,0),(0x783,20,30),(0x783,40,30),(0x784,60,40),
+                (0x75b,0,50),(0x75c,201,50)):
+                check(f'INOU.INJT {addr} {wrong}');check('F5DG.ZREC',0);check(f'INOU.INJT {addr} {right}')
+            for hi,lo,orig in ((0x464,0x465,0x69),(0x46c,0x46b,0x28)):
+                for invalid in (0,255):
+                    check(f'INOU.INJT {hi} {invalid}');check(f'INOU.INJT {lo} {invalid}');check('F5DG.ZREC',0)
+                check(f'INOU.INJT {hi} 9');check(f'INOU.INJT {lo} {orig}')
+            check('INOU.NWRT',0);check('ZOEM')
+            if zen_failure: check('INOU.FAIL')
+            check('F5DG.ZREC',2 if zen_failure else 1);check('F5DG.ZREC',0);check('INOU.NWRT',1)
+            check('INOU.ECRR 0x741',1);check('F5DG.ZRDY',0 if zen_failure else 1)
+            if zen_failure:
+                check('F5DG.CBEG 0xA0',0);check('F5DG.PRST',4);check('ZOEM')
+        if cold_origin[0]==0:
+            check('SELR 0x80')
+            check('F5DG.CBEG 0x00',0)
+            check('SELR 0')
+            check('MMRK 1');check('F5DG.CBEG 0x00',0);check('MMRK 0')
+            check('FOWN 1');check('F5DG.CBEG 0x00',0);check('FOWN 0')
+        check('INOU.NWRT',int(zen))
+    else:
+        check('DCON 0');check('F5DG.GATE 1',0);check('DCON 1');check('F5DG.GATE 2',0)
+        check(f'DCON {supply}')
+        cas(4,0,office[4],0);check('F5DG.GATE '+('2' if battery else '1'));check('CMPR 3')
+        if empty==emptyA0:
+            check('MMRK 2');fan(empty[0],0);check('MMRK 0');check('INOU.NWRT',1)
+            check(f'DCON {1-supply}');fan(empty[0],0);check(f'DCON {supply}');check('INOU.NWRT',1)
+        fan(empty[0]^0x40,0); check('INOU.NWRT',1); fan(empty[0]);check('INOU.NWRT',2);check('INOU.ECRR 0x751',empty[0]^0x40)
+        check(f'DCON {1-supply}');fan(empty[0]^0x40,0); check(f'DCON {supply}')
+        fan(empty[0]^0x40);check('INOU.NWRT',3);check('CMPR 3')
+        cas(50,0,4,0);cas(50,0,0x84,0);cas(0x741,0,1,0);cas(1,0,60,0);cas(5,0,0xee,0)
+        check('PROT 0x10');cas(4,0,office[4],0);fan(empty[0],0);check('PROT 0')
+    def stage(src,dst):
+        for i in itertools.chain(range(3,50),[0]):
+            if src[i]!=dst[i]: cas(i,src[i],dst[i])
+    def move(src,dst):
+        # Mirror Session::move: lower PL first, disable RAM, stage cooling,
+        # then raise PL after the full curve is active.
+        boosted=src[0] & 0x40
+        target=bytes([dst[0] | boosted])+dst[1:]
+        is_empty=dst in (empty80,empty00,emptyA0)
+        current=list(src)+[0 if src in (empty80,empty00,emptyA0,cold_origin) else 4]
+        def change(i,value):
+            if current[i]!=value:
+                cas(i,current[i],value)
+                current[i]=value
+        ceiling=office if is_empty else target
+        for i in (1,2):
+            if ceiling[i]<current[i]: change(i,ceiling[i])
+        change(50,0)
+        if is_empty:
+            change(0,target[0]); change(1,0); change(2,0)
+        for i in range(3,50):
+            change(i,target[i])
+        change(0,target[0])
+        change(50,0 if is_empty else 4)
+        for i in (2,1):
+            change(i,target[i])
+        assert bytes(current[:50])==target
+    def restore_cold(src,dst):
+        anchor=office if dst==cold_zen else gaming
+        if src!=anchor:
+            move(src,anchor)
+        current=list(anchor)+[4]
+        def change(i,value):
+            if current[i]!=value:
+                cas(i,current[i],value)
+                current[i]=value
+        change(50,0)
+        for i in (1,2):
+            if dst[i]<current[i]: change(i,dst[i])
+        change(0,dst[0])
+        for i in range(3,50):
+            change(i,dst[i])
+        for i in (2,1):
+            if dst[i]>current[i]: change(i,dst[i])
+        assert bytes(current[:50])==dst and current[50]==0
+    if zen_failure:
+        linuxSteps=[]
+    elif cold:
+        check('CMPR 0')
+        check(f'F5DG.CBEG 0x{cold_origin[0]:02X}')
+        check('F5DG.CCHK')
+        check('INOU.NWRT',int(zen))
+        if zen:
+            check('INOU.INJT 0xF10 1');check('F5DG.CCHK',0)
+            fan(0xA0,0);cas(3,0,office[3],0);check('INOU.NWRT',1)
+            check('INOU.INJT 0xF10 0');check('F5DG.CCHK')
+        if cold_boost:
+            fan(cold_origin[0])
+            check('CMPR 16')
+            check('F5DG.CCHK')
+            fan(cold_origin[0]^0x40)
+            check('CMPR 0')
+            check('F5DG.CCHK')
+            check('INOU.ECRR 0x741',1)
+            check('F5DG.CEND')
+            check('F5DG.CCHK',0)
+        else:
+            target_index=console_values.index(cold_target)
+            move(cold_origin,cold_target)
+            check(f'CMPR {4+target_index}')
+            check('F5DG.CCHK')
+            check('INOU.ECRR 0x741',1)
+            fan(cold_target[0])
+            check(f'CMPR {10+target_index}')
+            check('F5DG.CCHK')
+            fan(cold_target[0]^0x40)
+            check(f'CMPR {4+target_index}')
+            check('F5DG.CCHK')
+            check('INOU.ECRR 0x741',1)
+            restore_cold(cold_target,cold_origin)
+            check('CMPR 0')
+            check('F5DG.CCHK')
+            check('F5DG.CEND')
+            check('F5DG.CCHK',0)
+        linuxSteps=[]
+    else:
+        stage(empty,office);check('F5DG.COOL',2);cas(50,0,4)
+        cas(1,0,60,0);cas(2,0,40);cas(1,0,30);check('CMPR 1');cas(0,0xa0,0,0)
+        fan(0xa0);check('INOU.ECRR 0x751',0xe0);cas(50,4,0)
+        boostedOffice=bytes([0xe0])+office[1:];boostedGaming=bytes([0x40])+gaming[1:]
+        cas(0,0xe0,0,0);stage(boostedOffice,boostedGaming);check('F5DG.COOL')
+        cas(50,0,4);cas(2,40,60);cas(1,30,60);fan(0x40);check('CMPR 2')
+        cas(1,60,30);cas(2,60,40);cas(50,4,0);stage(gaming,office);cas(50,0,4);check('CMPR 1')
+        cas(50,4,0);stage(office,empty);cas(1,30,0);cas(2,40,0);check('CMPR 3')
+        check(f'DCON {1-supply}');cas(3,0,office[3],0);check('F5DG.GATE 0');check(f'DCON {supply}');check('CMPR 0')
+        # Exercise every console curve in both directions on AC and battery, with
+        # the verified boost bit toggled while each full image is active.
+        check('F5DG.GATE '+('2' if battery else '1'))
+        for index,target in enumerate(console_values,4):
+            move(empty,target);check(f'CMPR {index}')
+            fan(target[0]);fan(target[0]^0x40)
+            move(target,empty);check('CMPR 3')
+        check('F5DG.GATE 0')
+        check('AMW0.F5BC 0 3 9',9);check('AMW0.F5BC 0 3 0xB0',176);check('F5DG.BCNT',1)
+        check('AMW0.F5BC 0 3 0xA4',0);check('AMW0.FWCT',2);check('KVAL',0x100000001)
+        check('WVAL',(0xa4<<32)+3)
+        check('AMW0.F5BC 0 3 0xA7',0xa7);check('AMW0.F5BC 1 3 0xA4',0xa4);check('KVAL',0x100000001)
+        check('AMW0.FWCT',4)
+        check('WVAL',(0xa7<<32)+4)
+        check('TPKY 0'); check('F5DG.TPKT',0); check('TPKY 1'); check('F5DG.TPKT',4)
+        check('AMW0.F5BC 0 3 5',5); check('F5DG.TPKT',10); check('AMW0.F5BC 0 3 4',4); check('F5DG.TPKT',13)
+        if rescue_f12:
+            check('F12K 1'); check('F5DG.TPKT',17)
+            check('F12K 0'); check('F5DG.TPKT',17)
+        linuxSteps=[(r'execute \_SB.AMW0.F5BC 0 3 0xA4',0xa4),(r'execute \_SB.AMW0.FWCT',7),(r'execute \_SB.KVAL',0x100000001),(r'execute \_SB.WVAL',(4<<32)+6),(r'execute \_SB.TPKY 1',1),(r'execute \_SB.F5DG.TPKT',17 if rescue_f12 else 13)]
+        if empty==emptyA0:
+            check('F5DG.GATE '+('2' if battery else '1'))
+            check('INOU.ECRW 0x7C7 0x22',0x22)
+            fan(emptyA0[0],0)
+            check('INOU.ECRR 0x7C7',0x22)
+            check('INOU.ECRW 0x7C7 0',0)
+            check('F5DG.GATE 0')
+    # Input to the interactive ACPICA debugger avoids its -b line length limit.
+    p=subprocess.run([acpiexec,str(path.with_suffix('.aml')),str(table),str(table.with_name('SSDT-F1-PWRB.aml'))],
+                     cwd=d,text=True,input='\n'.join(['osi install Darwin',*[c for c,_ in steps],'osi remove Darwin',*[c for c,_ in linuxSteps],'quit','']),
+                     capture_output=True,check=True,timeout=90)
+    steps+=linuxSteps
+    result=[int(x,16) for x in re.findall(r'\[Integer\]\s*=\s*([a-f0-9]+)',p.stdout,re.I)]
+    assert len(result)==len(steps),(len(result),len(steps),p.stdout[-4500:])
+    for (cmd,wanted),actual in zip(steps,result):
+        # AML logical True may be the all-ones integer.
+        assert actual==wanted or (wanted==1 and actual in (0xffffffff,0xffffffffffffffff)),(cmd,wanted,actual)
+    if cold:
+        label='direct boost' if cold_boost else f'target={cold_target[0]:02x}/{cold_target[1]:02x}/{cold_target[2]:02x}'
+        print(f'PASS: {table.name} cold {empty[:3].hex()} {"write failure" if zen_failure else label}, {len(steps)} AML assertions')
+    else:
+        print(f'PASS: {table.name} supply={supply}, {len(steps)} AML assertions including supply edge and foreign write refusals')
+
+with tempfile.TemporaryDirectory() as tmp:
+    d=Path(tmp)
+    exe=d/'engine'
+    subprocess.run(['c++','-std=c++14','-O2','-Wall','-Wextra','-Werror',str(here/'test-session.cpp'),'-o',str(exe)],check=True)
+    subprocess.run([str(exe),office.hex(),gaming.hex(),report_sample,a0_sample,a0_mark,cold00_sample,cold00_mark,a0_battery_sample],check=True)
+    sync_exe=d/'hotkey-sync'
+    subprocess.run(['c++','-std=c++14','-O2','-Wall','-Wextra','-Werror',str(here/'test-hotkey-sync.cpp'),'-o',str(sync_exe)],check=True)
+    subprocess.run([str(sync_exe)],check=True)
+    if engine_only:
+        sys.exit(0)
+    for battery in (True,False):
+        simulated_aml(d,empty80,0x22,battery)
+        simulated_aml(d,empty00,0,battery)
+        simulated_aml(d,emptyA0,0,battery)
+    for origin in (cold_start,cold_start00,cold_zen):
+        for target in console_profiles.values():
+            simulated_aml(d,origin,0,False,cold=True,cold_target=target)
+        simulated_aml(d,origin,0,False,cold=True,cold_boost=True)
+    simulated_aml(d,cold_zen,0,False,cold=True,cold_boost=True,zen_failure=True)
