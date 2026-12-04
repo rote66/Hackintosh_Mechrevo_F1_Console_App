@@ -5,7 +5,7 @@ const { resolve } = require('node:path');
 const assert = require('node:assert/strict');
 const index = pathToFileURL(resolve(__dirname, '../app/F1Console.app/Contents/Resources/console/index.html')).href;
 const output = process.env.F1_PREVIEW_DIR;
-const version = '1.3.4';
+const version = '1.3.11';
 const oemProfileFixture = `a01e28${'00'.repeat(48)}`;
 const fixture = {
   settings: {
@@ -201,7 +201,7 @@ async function checkBatteryPixels(gauge) {
           assert.equal(await usbToggle.getAttribute('aria-checked'),'mixed');
           assert.equal(await page.locator('button[data-key="confirm_usb_s5_prepare_on"]').count(),0);
           assert.match(await page.locator('.usb-config-evidence').innerText(),/1（开）/);
-          assert.match(await page.locator('.usb-prepare-status').innerText(),/F1Profile 0\.9\.11.*RVER=19\/ZREC/);
+          assert.match(await page.locator('.usb-prepare-status').innerText(),/F1Profile 0\.9\.18.*RVER=24\/WRDY/);
           assert.match(await page.locator('.usb-prepare-status').innerText(),/管理员授权会话不可用/);
           await noImplicitWrites('rendering configured-on state without the required driver marker');
 

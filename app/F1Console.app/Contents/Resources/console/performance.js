@@ -69,6 +69,8 @@
     const text = blocked || reason;
     const simpleReasons = {
       'unrecognized-image-or-controls': '驱动状态未确认，暂不可用。',
+      'blank-curve-no-restorable-power-pair': '风扇曲线为空，当前功耗没有对应的原厂档位；仅可查看。',
+      'cold-start-oem-proof-unavailable': '固件读数未通过核对；暂不能切档。',
       'unsupported schema': '此项暂不可用。',
     };
     return simpleReasons[text] || text || '此项暂不可用。';
@@ -78,6 +80,15 @@
     const driver = model && model.driver && typeof model.driver === 'object' ? model.driver : {};
     if (driver.availability === 'disconnected' || driver.state === 'disconnected') return '设备未连接';
     if (driver.coldStartReady === true) return '冷启动已确认';
+    if (driver.state === 'checking-power-transition') return '正在核对供电状态';
+    if (driver.state === 'recovering-console-profile') return '正在恢复上次确认的档位';
+    if (driver.state === 'checking-sleep-restore') return '正在核对睡眠前的曲线还原';
+    if (driver.state === 'checking-fan-transition') return '正在核对强冷开关';
+    if (driver.state === 'switch-interrupted-waiting-ac') return '切档已中断，等待接回电源';
+    if (driver.state === 'switch-interrupted-waiting-battery') return '切档已中断，等待恢复电池供电';
+    if (driver.state === 'switch-recovery-owner-unconfirmed' || driver.state === 'switch-recovery-unconfirmed') return '无法确认中断现场，切档已停用';
+    if (driver.state === 'blank-curve-no-restorable-power-pair') return '空曲线，仅可查看';
+    if (driver.state === 'cold-start-oem-proof-unavailable') return '固件读数未确认';
     if (driver.state === 'unrecognized-image-or-controls') return '驱动未确认';
     if (driver.state === 'armed' || ['armed-emptyA0', 'armed-empty80', 'armed-empty00', 'armed', 'preset', 'armed-preset'].includes(driver.profileEntry)) return '驱动已就绪';
     return '驱动状态未知';

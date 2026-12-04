@@ -391,7 +391,7 @@
       else if (onReason === 'telemetry-unavailable' || driver.telemetryStatus === 'unavailable') blockers.push('EC 配置位或硬件状态读回不稳定');
       if (onReason === 'capability-unavailable' || !Number.isInteger(driver.usbS5PrepareOnReady)) {
         blockers.push(driver.hardwareCapabilities === 'ec:14'
-          ? '请核对此包配套的 F1Profile 0.9.11 驱动与 SSDT RVER=19/ZREC'
+          ? '请核对此包配套的 F1Profile 0.9.18 驱动与 SSDT RVER=24/WRDY'
           : '当前硬件能力未确认，无法验证配置开启的初始化路径');
       } else if (onReason === 'ready' && (!authorized || ac !== 0 || !usbUnavailable)) {
         blockers.push('当前读回与初始化就绪状态不一致，请刷新复查');

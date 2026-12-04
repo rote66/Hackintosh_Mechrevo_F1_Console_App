@@ -102,6 +102,22 @@ assert.match(guardedUnknown, /data-key="boost" data-value="0" disabled/);
 
 const disconnected = render({ driver: { availability: 'disconnected', state: null } });
 assert.match(disconnected, /class="f1-performance-entry">设备未连接/);
+const unmatched = render({ driver: { state: 'blank-curve-no-restorable-power-pair', coldStartReady: false } });
+assert.match(unmatched, /class="f1-performance-entry">空曲线，仅可查看/);
+assert.match(unmatched, /data-key="apply_zen_db" data-value="0" disabled/);
+for (const [state, message] of [
+  ['checking-power-transition', '正在核对供电状态'],
+  ['checking-fan-transition', '正在核对强冷开关'],
+  ['switch-interrupted-waiting-ac', '等待接回电源'],
+  ['recovering-console-profile', '正在恢复上次确认的档位'],
+  ['checking-sleep-restore', '正在核对睡眠前的曲线还原'],
+  ['switch-interrupted-waiting-battery', '等待恢复电池供电'],
+  ['switch-recovery-unconfirmed', '切档已停用'],
+]) {
+  const interrupted = render({driver: {state, coldStartReady: false}});
+  assert.ok(interrupted.includes(message));
+  assert.match(interrupted, /data-key="apply_zen_db" data-value="0" disabled/);
+}
 
 const typedReadbacks = render({ driver: { state: 'armed', profileEntry: 'preset' }, settings: {
   performance: { value: 0, rememberedValue: 0, requestable: true, supportedValues: [0, 1, 2] },
