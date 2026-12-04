@@ -23,6 +23,11 @@ struct Context {
     }
 };
 static_assert(sizeof(Context)==60, "CTXT wire layout");
+inline bool blankColdImage(const Image &image) {
+    if (image.b[0]!=0 && image.b[0]!=0x80 && image.b[0]!=0xa0) return false;
+    for (unsigned i=3;i<sizeof(image.b);++i) if (image.b[i]) return false;
+    return true; // F10, not represented by Image, is checked independently in AML.
+}
 struct Markers {
     Byte b[12];
     bool matches(const Context &v) const {
@@ -39,27 +44,38 @@ struct Markers {
     }
     bool borrowedMatches(const Context &v) const { return fullMatches(v); }
     bool a0BlankMatches(const Context &v) const { return fullMatches(v); }
-    bool coldMatches(Byte selector) const {
-        if (selector!=0x00 && selector!=0x80 && selector!=0xa0) return false;
-        const Byte pl1=selector==0xa0?0x1e:0x3c, pl2=selector==0xa0?0x28:0x3c;
+    bool coldMatches(const Image &image) const {
+        const Byte selector=image.b[0], pl1=image.b[1], pl2=image.b[2];
+        if (!blankColdImage(image)) return false;
         const Byte expect[]={0x12,0x01,selector,0x6c,pl1,pl2,pl2,0x00,0x00,0x00,0x00,0x00};
         for (unsigned i=0;i<sizeof(expect);++i) if (b[i]!=expect[i]) return false;
         return true;
     }
 };
 struct Tables {
-    Image coldStart{{0x80,0x3c,0x3c}}, coldStart00{{0x00,0x3c,0x3c}}, coldZen{{0xa0,0x1e,0x28}},
+    Image coldStart{{0x80,0x3c,0x3c}}, coldStart00{{0x00,0x3c,0x3c}}, coldZen{{0xa0,0x1e,0x28}}, coldA060{{0xa0,0x3c,0x3c}},
           empty80{{0x80}},empty00{},emptyA0{{0xA0}},office{},gaming{},perfLow{},perfMed{},perfHigh{},zen20{},zen30{},zen40{};
+    Mode coldAnchor(const Image &v) const {
+        if (!blankColdImage(v) || !v.b[1] || !v.b[2]) return Mode::unknown;
+        const Mode profiles[]={Mode::office,Mode::gaming,Mode::zen20,Mode::zen40,Mode::perfLow,Mode::perfMed};
+        for (Mode m:profiles) {
+            const Image &ref=image(m);
+            if (v.b[1]==ref.b[1] && v.b[2]==ref.b[2]) return m;
+        }
+        return Mode::unknown;
+    }
+    bool cleanColdContext(const Context &v,int supply) const {
+        return (supply==0 || supply==1) && v.ac==supply && v.board==0x12 && v.cap==0x6c && v.paired() &&
+            v.gate==1 && !v.protect && !v.ram && !v.ramHi && blankColdImage(v.image);
+    }
     Mode mode(const Context &v,int supply=1) const {
         if ((supply!=0 && supply!=1) || !v.paired() || v.ac!=supply || v.board!=0x12 || v.cap!=0x6c)
             return Mode::unknown;
         // A cold candidate is not authorization: the independent AML probe is required.
         if (supply==1 && v.gate==1 && v.ram==0 && v.ramHi==0 && v.image==coldZen &&
-            (v.protect==0x10 || v.protect==0)) return Mode::coldStart;
+            v.protect==0x10) return Mode::coldStart;
         if (v.protect!=0) return Mode::unknown;
-        if (supply==1 && v.gate==1 && v.gateLo==1 && v.gateHi==0x22 &&
-            v.ram==0 && v.ramLo==0 && v.ramHi==0 &&
-            (v.image==coldStart || v.image==coldStart00))
+        if (cleanColdContext(v,supply) && coldAnchor(v.image)!=Mode::unknown)
             return Mode::coldStart;
         if (v.gate!=0) return Mode::unknown;
         if (v.ram==0 && v.image==empty80) return Mode::empty80;
@@ -76,14 +92,14 @@ struct Tables {
         return Mode::unknown;
     }
     Mode borrowedMode(const Context &v) const {
-        if (!v.paired() || v.ac!=1 || v.board!=0x12 || v.cap!=0x6c || v.protect!=0 ||
+        if (!v.paired() || v.ac>1 || v.board!=0x12 || v.cap!=0x6c || v.protect!=0 ||
             v.gate!=1 || v.gateLo!=1 || v.gateHi!=0x22) {
             // The mode byte may carry only the independently verified boost bit.
             return Mode::unknown;
         }
         Image base=v.image;
         base.b[0]&=0xBF;
-        if (v.ram==0 && (base==coldStart || base==coldStart00 || base==coldZen)) return Mode::coldStart;
+        if (v.ram==0 && v.ramHi==0 && coldAnchor(base)!=Mode::unknown) return Mode::coldStart;
         if (v.ram!=4) return Mode::unknown;
         if (base==gaming) return Mode::gaming;
         if (base==office) return Mode::office;
@@ -170,15 +186,16 @@ template<class P> class Session {
         else possible.image.b[i]=dest;
         pending=true;
         if (!p.cas(i,old,dest)) return fail("compare-or-readback");
-        shadow=possible; pending=false;
         if (borrowed && i==50) {
-            Context actual{},expected=shadow;
+            Context actual{},expected=possible;
             if (!two(actual,nullptr,"F1BorrowedSelector")) return fail("borrowed-selector-pair-unverified");
+            if (!dest && actual.ramHi!=0) return fail("borrowed-selector-pair-unverified");
             expected.ramHi=actual.ramHi;
             if (!expected.matches(actual) || !p.borrowedMarks(actual,"F1BorrowedSelector"))
                 return fail("borrowed-selector-pair-unverified");
-            shadow.ramHi=actual.ramHi;
+            possible.ramHi=actual.ramHi;
         }
+        shadow=possible; pending=false;
         if (borrowed && (!sameCurrent() || !p.borrowedCheck())) return fail("borrowed-state-after-write");
         return true;
     }
@@ -196,29 +213,33 @@ template<class P> class Session {
             !prove("F1BorrowedBeforePower")) return fail("borrowed-power-boundary-unverified");
         for (unsigned i=1;i<=2;++i)
             if (ceiling.b[i]<shadow.image.b[i] && !change(i,ceiling.b[i])) return false;
-        if (!change(50,0)) return false;
-        if (!sameCurrent()) return fail("table-not-disabled");
-        if (blank(m) && (!change(0,dst.b[0]) || !change(1,0) || !change(2,0))) return false;
-        for (unsigned i=3;i<50;++i) if (!change(i,dst.b[i])) return false;
-        if (!change(0,dst.b[0])) return false;
-        if (!sameCurrent()) return fail("staged-image-mismatch");
-        if (borrowed && !prove("F1BorrowedCurveReady")) return fail("borrowed-curve-unverified");
-        if (!change(50,ram)) return false;
+        // If power changed after enabling the target curve, finish its limits
+        // without disabling and enabling the same cooling table a second time.
+        Image curve=shadow.image;
+        curve.b[1]=dst.b[1]; curve.b[2]=dst.b[2];
+        if (ram!=4 || shadow.ram!=4 || !(curve==dst)) {
+            if (!change(50,0)) return false;
+            if (!sameCurrent()) return fail("table-not-disabled");
+            if (blank(m) && (!change(0,dst.b[0]) || !change(1,0) || !change(2,0))) return false;
+            for (unsigned i=3;i<50;++i) if (!change(i,dst.b[i])) return false;
+            if (!change(0,dst.b[0])) return false;
+            if (!sameCurrent()) return fail("staged-image-mismatch");
+            if (borrowed && !prove("F1BorrowedCurveReady")) return fail("borrowed-curve-unverified");
+            if (!change(50,ram)) return false;
+        }
         if (borrowed && (dst.b[1]>shadow.image.b[1] || dst.b[2]>shadow.image.b[2]) &&
             !prove("F1BorrowedModeEnabled")) return fail("borrowed-power-enable-unverified");
         if (!change(2,dst.b[2]) || !change(1,dst.b[1])) return false;
         return sameCurrent() || fail("target-mismatch");
     }
     bool restoreCold() {
-        const bool zen=original.image==t.coldZen;
-        if (!zen && !(original.image==t.coldStart) && !(original.image==t.coldStart00))
-            return fail("cold-origin-unverified");
+        const Mode anchor=t.coldAnchor(original.image);
+        if (anchor==Mode::unknown) return fail("cold-origin-unverified");
         Image dst=original.image;
         dst.b[0] |= shadow.image.b[0]&0x40;
         if (shadow.ram==0 && shadow.image==dst) return sameCurrent() || fail("cold-restore-noop-unverified");
         if (borrowed && !prove("F1BorrowedBeforeColdRestore")) return fail("cold-restore-boundary-unverified");
         // Restore the original limits with a known active curve before disabling RAM.
-        const Mode anchor=zen?Mode::office:Mode::gaming;
         Image ceiling=t.image(anchor);
         ceiling.b[0]|=shadow.image.b[0]&0x40;
         if (!move(anchor) || shadow.ram!=4 || !(shadow.image==ceiling) ||
@@ -266,24 +287,26 @@ template<class P> class Session {
         return (p.count(end) && count==end) || fail("extra-key");
     }
     bool failUnless(const char *s) { if (why[0]=='-') why=s; return false; }
-    bool recover(Mode m,const char *tag) {
+    bool journalMatches(const Context &actual,Byte source) const {
+        Context expected=shadow;
+        expected.ac=source;
+        if (expected.matches(actual)) return true;
+        if (!pending) return false;
+        expected=possible; expected.ac=source;
+        if (borrowed && possible.ram!=shadow.ram) {
+            if (!possible.ram && actual.ramHi!=0) return false;
+            expected.ramHi=actual.ramHi; // matches() still requires a valid pair.
+        }
+        return expected.matches(actual);
+    }
+    bool recover(Mode m,const char *tag,bool *powerEdge=nullptr) {
         Context actual{};
         for (unsigned n=0;n<2;++n) {
             if (!two(actual)) { p.note("recovery-read-failed"); continue; }
-            bool pendingMatch=false;
-            if (pending) {
-                Context expected=possible;
-                if (borrowed && possible.ram!=shadow.ram) {
-                    // The borrowed RAM reply permits 0x22 only for active RAM=4.
-                    const bool pairAllowed=possible.ram==0?actual.ramHi==0:
-                        possible.ram==4 && (actual.ramHi==0 || actual.ramHi==0x22);
-                    if (pairAllowed) expected.ramHi=actual.ramHi;
-                    pendingMatch=pairAllowed && expected.matches(actual);
-                } else {
-                    pendingMatch=expected.matches(actual);
-                }
+            if (powerEdge && (!p.power() || (actual.ac<=1 && actual.ac!=shadow.ac))) {
+                *powerEdge=true; return false;
             }
-            if (!actual.matches(shadow) && !pendingMatch) {
+            if (!journalMatches(actual,shadow.ac)) {
                 p.note("state-not-owned"); return false;
             }
             const bool marked=borrowed?markPair(actual,"F1Recovery")&&p.borrowedCheck():verifiedMarks(actual,"F1Recovery");
@@ -329,11 +352,15 @@ public:
         return FanProtectionRecovery::verified;
     }
     bool captureVerified() const { return lastCaptureVerified; }
-    bool coldCandidate() {
+    bool coldOemProof(const Context &v) {
+        if (v.protect==0x10) return v.image==t.coldZen && p.zenReady();
+        return !v.protect && p.wakeReady(v.image);
+    }
+    bool coldCandidate(int supply=1) {
         Context candidate{};
         if (!two(candidate,"F1ColdA","F1ColdB") || !p.power() ||
-            t.mode(candidate,1)!=Mode::coldStart ||
-            !p.coldMarks(candidate,"F1Cold") || (candidate.image==t.coldZen && !p.zenReady())) {
+            t.mode(candidate,supply)!=Mode::coldStart ||
+            !p.coldMarks(candidate,"F1Cold") || !coldOemProof(candidate)) {
             why="cold-start-shape-unverified";
             return false;
         }
@@ -341,9 +368,9 @@ public:
         why="cold-start-image";
         return true;
     }
-    bool beginCold(const Context *offered=nullptr) {
-        if (!coldCandidate() || original.protect!=0 || (offered && !offered->matches(original)) ||
-            !p.coldLease(original.image.b[0])) return fail("cold-start-lease-refused");
+    bool beginCold(const Context *offered=nullptr,int supply=1) {
+        if (!coldCandidate(supply) || original.protect!=0 || (offered && !offered->matches(original)) ||
+            !p.coldLease(original.image)) return fail("cold-start-lease-refused");
         shadow=original; pending=cleanup=false; borrowed=true;
         return true;
     }
@@ -374,11 +401,15 @@ public:
             if (m==Mode::coldStart && !p.coldMarks(base,"F1Cold")) {
                 why="cold-start-markers-unverified"; return Mode::unknown;
             }
-            if (m==Mode::coldStart && base.image==t.coldZen && !p.zenReady()) {
+            if (m==Mode::coldStart && !coldOemProof(base)) {
                 why="cold-start-oem-proof-unavailable"; return Mode::unknown;
             }
             why=m==Mode::coldStart?"cold-start-image":"matched";
-            if (m==Mode::unknown) why="unrecognized-image-or-controls";
+            if (m==Mode::unknown) {
+                why="unrecognized-image-or-controls";
+                if (t.cleanColdContext(base,supply) && p.coldMarks(base,"F1Cold") && p.wakeReady(base.image))
+                    why="blank-curve-no-restorable-power-pair";
+            }
             return m;
         }
         return Mode::unknown;

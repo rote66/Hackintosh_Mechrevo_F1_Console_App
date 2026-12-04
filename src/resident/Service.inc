@@ -122,7 +122,7 @@ private:
     void quiesce() {
         IOLockLock(lock);
         if (running) {
-            running=false; touch.suspend(); control.suspend();
+            running=false; touch.suspend(); control.stop();
             publishConsoleState();
         }
         (void)hardwareSleep();
@@ -226,7 +226,7 @@ public:
     bool start(IOService *provider) override {
         if (!IOService::start(provider) || !(dev=OSDynamicCast(IOACPIPlatformDevice,provider))) return false;
         UInt32 v=0;
-        if (!dsdt() || !integer("RVER",v) || v!=19 ||
+        if (!dsdt() || !integer("RVER",v) || v!=24 ||
             !block("GMNG",&tables.gaming,50) || !block("OFFC",&tables.office,50) ||
             !block("GLOW",&tables.perfLow,50) || !block("GMED",&tables.perfMed,50) ||
             !block("GMNG",&tables.perfHigh,50) || !block("OLOW",&tables.zen20,50) ||

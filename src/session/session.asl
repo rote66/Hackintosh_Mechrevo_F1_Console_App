@@ -1,5 +1,5 @@
 #ifdef F1_DUAL
-Name (RVER, 19)
+Name (RVER, 24)
 Name (TPKT, Zero)
 Name (TTIM, Zero)
 Method (TKEY, 1, Serialized) {
@@ -15,13 +15,13 @@ Name (FCNT, Zero)
 Name (WCNT, Zero)
 Name (WKEY, 0xFFFF)
 Name (BOWN, Zero)
+Name (BTRY, 0x100) // Exact destination of one unresolved FANB write, or none.
 Name (COWN, Zero)
 Name (PRST, Zero)
 Name (CSEL, 0x80)
 Name (CIMG, Buffer (50) { 0x80, 0x3C, 0x3C })
 Name (C80I, Buffer (50) { 0x80, 0x3C, 0x3C })
-Name (C00I, Buffer (50) { 0x00, 0x3C, 0x3C })
-Name (CZNI, Buffer (50) { 0xA0, 0x1E, 0x28 })
+Name (CPRF, Package () { OFFC, GMNG, OLOW, OHIG, GLOW, GMED })
 #else
 Name (RVER, 8)
 #endif
@@ -94,57 +94,81 @@ Method (CPOK, 0, Serialized)
         (\_SB.INOU.ECRR (0x78E) == 0x6C) && (\_SB.INOU.ECRR (0x7C5) == Zero))
 }
 #ifdef F1_DUAL
-// Prove the open Office origin separately from the closed-gate F1PR path.
-// The F1OC prefix includes F10 (absent from CTXT). Duty and tach are live,
-// not part of the signature; a missing/zero channel is not enough evidence.
-Method (ZCHK, 1, Serialized)
+// A power pair is restorable only through a complete OEM curve with BOTH limits.
+Method (CLIM, 2, Serialized)
 {
-    If (OWND || COWN || BOWN || PSRC != 0xFF || \_SB.PC00.LPCB.EC0.XCIN != One ||
-        (Arg0 != Zero && Arg0 != 0x10)) { Return (Zero) }
-    Local0 = Buffer (60) { 0x12,0x6C,1,0,0,0xA0,0x1E,0x28 }
+    For (Local0 = Zero, Local0 < SizeOf (CPRF), Local0++) {
+        Local1 = DerefOf (CPRF [Local0])
+        If (Arg0 == DerefOf (Local1 [1]) && Arg1 == DerefOf (Local1 [2])) { Return (One) }
+    }
+    Return (Zero)
+}
+// Prove a blank curve, including F10 which CTXT omits. Power limits and live
+// fan readings are not a curve identity. Only the original Zen tuple may bypass.
+// Arg4 is the host's bound supply. Arg5 requires running fans for recovery,
+// including after the protection bit has already been cleared.
+Method (ZCHK, 6, Serialized)
+{
+    If (OWND || COWN || BOWN || BTRY != 0x100 || PSRC != 0xFF || Arg4 > One ||
+        \_SB.PC00.LPCB.EC0.XCIN != Arg4 || (Arg5 && Arg4 != One) ||
+        (Arg1 != Zero && Arg1 != 0x80 && Arg1 != 0xA0) || Arg2 > 255 || Arg3 > 255 ||
+        (Arg0 != Zero && (!Arg5 || Arg0 != 0x10 || Arg1 != 0xA0 || Arg2 != 0x1E || Arg3 != 0x28))) { Return (Zero) }
+    Local0 = Buffer (60) { 0x12,0x6C,1 }
     Local0 [3] = Arg0
+    Local0 [5] = Arg1 Local0 [6] = Arg2 Local0 [7] = Arg3
     Local0 [57] = One
     Local0 [58] = 0x22
-    Local0 [59] = One
-    Local1 = Buffer (12) { 0x12,1,0xA0,0x6C,0x1E,0x28,0x28 }
+    Local0 [59] = Arg4
+    Local1 = Buffer (12) { 0x12,1,0,0x6C }
+    Local1 [2] = Arg1 Local1 [4] = Arg2 Local1 [5] = Arg3 Local1 [6] = Arg3
     If (CTXT () != Local0 || MARK () != Local1) { Return (Zero) }
     Local2 = F1OC ()
-    If (SizeOf (Local2) != 60 || DerefOf (Local2 [0]) != 0xA0 ||
-        DerefOf (Local2 [1]) != 0x1E || DerefOf (Local2 [2]) != 0x28 ||
+    If (SizeOf (Local2) != 60 || DerefOf (Local2 [0]) != Arg1 ||
+        DerefOf (Local2 [1]) != Arg2 || DerefOf (Local2 [2]) != Arg3 ||
         DerefOf (Local2 [51]) != One || DerefOf (Local2 [52]) != Arg0 ||
         DerefOf (Local2 [53]) != Zero) { Return (Zero) }
     For (Local3 = 3, Local3 < 51, Local3++) {
         If (DerefOf (Local2 [Local3]) != Zero) { Return (Zero) }
     }
-    For (Local3 = 54, Local3 < 56, Local3++) {
-        Local4 = DerefOf (Local2 [Local3])
-        If (!Local4 || Local4 > 200) { Return (Zero) }
+    // The two legacy performance origins did not require spinning fans.
+    If (Arg1 == 0xA0 || Arg2 != 0x3C || Arg3 != 0x3C) {
+        // Both commands at zero permit stopped or coasting tach readings.
+        Local5 = !Arg5 && !DerefOf (Local2 [54]) && !DerefOf (Local2 [55])
+        For (Local3 = Zero, Local3 < 2, Local3++) {
+            Local4 = DerefOf (Local2 [54 + Local3])
+            Local6 = 56 + Local3 * 2
+            Local7 = (DerefOf (Local2 [Local6]) << 8) | DerefOf (Local2 [Local6 + One])
+            If (Local4 > 200 || Local7 == 0xFFFF || (!Local5 && (!Local4 || !Local7))) { Return (Zero) }
+        }
     }
-    For (Local3 = 56, Local3 < 60, Local3 += 2) {
-        Local4 = (DerefOf (Local2 [Local3]) << 8) | DerefOf (Local2 [Local3 + One])
-        If (!Local4 || Local4 == 0xFFFF) { Return (Zero) }
-    }
-    Return (!OWND && !COWN && !BOWN && PSRC == 0xFF && \_SB.PC00.LPCB.EC0.XCIN == One)
+    Return (!OWND && !COWN && !BOWN && BTRY == 0x100 && PSRC == 0xFF && \_SB.PC00.LPCB.EC0.XCIN == Arg4)
 }
 Method (ZRDY, 0, Serialized)
 {
     Local0 = \_SB.INOU.ECRR (0x7C5)
     // With protection already restored, require our own successful recovery.
     If ((Local0 != 0x10 || PRST != Zero) && (Local0 != Zero || PRST != 5)) { Return (Zero) }
-    If (!ZCHK (Local0)) { Return (Zero) }
+    If (!ZCHK (Local0, 0xA0, 0x1E, 0x28, One, One)) { Return (Zero) }
     Sleep (120)
-    Return (ZCHK (Local0))
+    Return (ZCHK (Local0, 0xA0, 0x1E, 0x28, One, One))
+}
+// This origin has normal protection already. Never invoke ZREC or consume PRST.
+Method (WRDY, 4, Serialized)
+{
+    If ((PRST != Zero && PRST != 3 && PRST != 5) || !ZCHK (Zero, Arg0, Arg1, Arg2, Arg3, Zero)) { Return (Zero) }
+    Sleep (120)
+    Return ((PRST == Zero || PRST == 3 || PRST == 5) && ZCHK (Zero, Arg0, Arg1, Arg2, Arg3, Zero))
 }
 Method (ZREC, 0, Serialized)
 {
     If (PRST || !ZRDY () || \_SB.INOU.ECRR (0x7C5) != 0x10) { Return (Zero) }
     PRST = 2
-    If (!ZCHK (0x10) || \_SB.INOU.ECRR (0x741) != One ||
+    If (!ZCHK (0x10, 0xA0, 0x1E, 0x28, One, One) || \_SB.INOU.ECRR (0x741) != One ||
         \_SB.PC00.LPCB.EC0.XCIN != One || \_SB.INOU.ECRR (0x7C5) != 0x10) { PRST = One Return (Zero) }
     \_SB.INOU.ECRW (0x7C5, Zero)
-    If (!ZCHK (Zero)) { PRST = 4 Return (2) }
+    If (!ZCHK (Zero, 0xA0, 0x1E, 0x28, One, One)) { PRST = 4 Return (2) }
     Sleep (120)
-    If (!ZCHK (Zero)) { PRST = 4 Return (2) }
+    If (!ZCHK (Zero, 0xA0, 0x1E, 0x28, One, One)) { PRST = 4 Return (2) }
     PRST = 5
     Return (One)
 }
@@ -269,30 +293,30 @@ Method (CBOK, 0, Serialized)
     If (SNAP () != Local0 || !CCHK ()) { Return (Zero) }
     Return (One)
 }
-Method (CBEG, 1, Serialized)
+Method (CBEG, 4, Serialized)
 {
-    If (OWND || !CPOK () || \_SB.PC00.LPCB.EC0.XCIN != One ||
+    If (OWND || !CPOK () || Arg3 > One || \_SB.PC00.LPCB.EC0.XCIN != Arg3 ||
         \_SB.INOU.ECRR (0x741) != One || PAIR (One) != 0x2201 ||
         \_SB.INOU.ECRR (0x7C6) != Zero || PAIR (Zero) != Zero) { Return (Zero) }
     Local0 = SNAP ()
-    If (Arg0 == 0xA0 && (!ZRDY () || PRST != 5)) { Return (Zero) }
-    If (SizeOf (Local0) != 50 || (Local0 != C80I && Local0 != C00I && Local0 != CZNI) ||
-        DerefOf (Local0 [0]) != Arg0 || \_SB.INOU.ECRR (0x751) != Arg0) { Return (Zero) }
+    If (SizeOf (Local0) != 50 || !CLIM (Arg1, Arg2) || !WRDY (Arg0, Arg1, Arg2, Arg3) ||
+        DerefOf (Local0 [0]) != Arg0 || DerefOf (Local0 [1]) != Arg1 || DerefOf (Local0 [2]) != Arg2) { Return (Zero) }
     Local1 = MARK ()
     Sleep (120)
     Local2 = MARK ()
-    Local3 = Buffer (12) { 0x12,0x01,0,0x6C,0x3C,0x3C,0x3C,0,0,0,0,0 }
-    Local3 [2] = Arg0
-    If (Arg0 == 0xA0) { Local3 [4] = 0x1E Local3 [5] = 0x28 Local3 [6] = 0x28 }
+    Local3 = Buffer (12) { 0x12,0x01,0,0x6C }
+    Local3 [2] = Arg0 Local3 [4] = Arg1 Local3 [5] = Arg2 Local3 [6] = Arg2
     If (SizeOf (Local1) != 12 || Local1 != Local2 || Local1 != Local3 ||
         SNAP () != Local0 || \_SB.INOU.ECRR (0x741) != One ||
-        \_SB.PC00.LPCB.EC0.XCIN != One || PAIR (One) != 0x2201 ||
+        \_SB.PC00.LPCB.EC0.XCIN != Arg3 || PAIR (One) != 0x2201 ||
         \_SB.INOU.ECRR (0x7C6) != Zero || PAIR (Zero) != Zero ||
-        \_SB.INOU.ECRR (0x751) != Arg0) { Return (Zero) }
-    If (COWN) { Return (CBOK ()) }
+        \_SB.INOU.ECRR (0x751) != Arg0 || !CPOK () || \_SB.INOU.ECRR (0xF10) != Zero) { Return (Zero) }
+    Local4 = Buffer (50) {}
+    Local4 [0] = Arg0 Local4 [1] = Arg1 Local4 [2] = Arg2
+    If (Local0 != Local4 || OWND || COWN || BOWN || PSRC != 0xFF) { Return (Zero) }
     CIMG = Local0
     CSEL = Arg0
-    PSRC = One
+    PSRC = Arg3
     COWN = One
     If (!CBOK ()) { COWN = Zero PSRC = 0xFF CSEL = 0x80 CIMG = C80I Return (Zero) }
     Return (One)
@@ -302,12 +326,56 @@ Method (CBEG, 1, Serialized)
 Method (CCHK, 0, Serialized)
 {
     If (!COWN || OWND || !CPOK () || \_SB.INOU.ECRR (0x741) != One ||
-        PSRC != One || \_SB.PC00.LPCB.EC0.XCIN != PSRC ||
-        (CSEL != Zero && CSEL != 0x80 && (CSEL != 0xA0 || PRST != 5 || CIMG != CZNI ||
-            \_SB.INOU.ECRR (0xF10) != Zero)) ||
+        PSRC > One || \_SB.PC00.LPCB.EC0.XCIN != PSRC ||
+        (CSEL != Zero && CSEL != 0x80 && CSEL != 0xA0) || \_SB.INOU.ECRR (0xF10) != Zero ||
+        (PRST != Zero && PRST != 3 && PRST != 5) ||
         DerefOf (CIMG [0]) != CSEL) { Return (Zero) }
     Local0 = \_SB.INOU.ECRR (0x7C6)
     If ((Local0 != Zero) && (Local0 != 4) || (\_SB.INOU.ECRR (0x751) & 0x40) != BOWN) { Return (Zero) }
+    Return (One)
+}
+Method (BFIT, 2, Serialized)
+{
+    If (Arg0 != (COWN | (Arg1 & 0x40))) { Return (Zero) }
+    If (BTRY != 0x100 && Arg1 != BTRY && Arg1 != (BTRY ^ 0x40)) { Return (Zero) }
+    Return ((Arg1 & 0x40) == BOWN || Arg1 == BTRY)
+}
+// Transfer an existing lease, never open one. Arg2 is the driver's complete
+// last confirmed (or single in-flight CAS) image on the new supply.
+Method (XFER, 3, Serialized)
+{
+    If (Arg0 > One || ObjectType (Arg2) != 3) { Return (Zero) }
+    If (SizeOf (Arg2) != 60) { Return (Zero) }
+    Local6 = DerefOf (Arg2 [5])
+    If (!BFIT (Arg1, Local6) ||
+        (OWND + COWN) != One || !CPOK ()) { Return (Zero) }
+    Local0 = DerefOf (Arg2 [59])
+    If (Local0 > One || (PSRC != Arg0 && PSRC != Local0) ||
+        DerefOf (Arg2 [2]) != One || DerefOf (Arg2 [57]) != One || DerefOf (Arg2 [58]) != 0x22 ||
+        \_SB.INOU.ECRR (0xF10) != Zero) { Return (Zero) }
+    Local1 = DerefOf (Arg2 [4])
+    Local2 = DerefOf (Arg2 [56])
+    If ((Local1 != Zero && Local1 != 4) || DerefOf (Arg2 [55]) != Local1 ||
+        (Local2 != Zero && Local2 != 0x22) || (COWN && !Local1 && Local2)) { Return (Zero) }
+    Local3 = Buffer (12) { 0x12,1,0,0x6C }
+    Local3 [2] = DerefOf (Arg2 [5])
+    Local3 [4] = DerefOf (Arg2 [6])
+    Local3 [5] = DerefOf (Arg2 [7])
+    Local3 [6] = DerefOf (Arg2 [7])
+    Local3 [8] = DerefOf (Arg2 [8])
+    Local3 [9] = DerefOf (Arg2 [9])
+    Local3 [10] = DerefOf (Arg2 [54])
+    If (CTXT () != Arg2 || MARK () != Local3) { Return (Zero) }
+    Sleep (120)
+    If (MARK () != Local3 || CTXT () != Arg2 || !CPOK () ||
+        (OWND + COWN) != One || !BFIT (Arg1, Local6) ||
+        \_SB.INOU.ECRR (0xF10) != Zero || \_SB.PC00.LPCB.EC0.XCIN != Local0) { Return (Zero) }
+    Local4 = PSRC
+    Local5 = BOWN
+    PSRC = Local0
+    BOWN = Local6 & 0x40
+    If (COWN && !CCHK ()) { PSRC = Local4 BOWN = Local5 Return (Zero) }
+    BTRY = 0x100
     Return (One)
 }
 Method (CCTX, 0, Serialized)
@@ -327,7 +395,7 @@ Method (CCTX, 0, Serialized)
 }
 Method (CEND, 0, Serialized)
 {
-    If (!CBOK () || \_SB.INOU.ECRR (0x7C6) != Zero || SNAP () != CIMG ||
+    If (BTRY != 0x100 || !CBOK () || \_SB.INOU.ECRR (0x7C6) != Zero || SNAP () != CIMG ||
         \_SB.INOU.ECRR (0x751) != CSEL || PAIR (Zero) != Zero) { Return (Zero) }
     COWN = Zero
     PSRC = 0xFF
@@ -358,6 +426,10 @@ Method (GATE, 1, Serialized)
     If ((\_SB.INOU.ECRR (0x741) == One) && (PAIR (One) == 0x2201)) { \_SB.INOU.ECRW (0x741, Zero) }
     If (\_SB.INOU.ECRR (0x741) != Zero || PAIR (One) != 0x2200) { Return (Zero) }
     OWND = Zero
+#ifdef F1_DUAL
+    If (!COWN && !BOWN) { PSRC = 0xFF }
+    BTRY = 0x100
+#endif
     Return (One)
 }
 Method (COOL, 0, Serialized)
@@ -395,7 +467,7 @@ Method (COOL, 0, Serialized)
 // Toggle the OEM fan boost bit only on a complete, recognized active or boot image.
 Method (FANB, 1, Serialized)
 {
-    If ((!OWND && !COWN) || !CPOK () || \_SB.INOU.ECRR (0x741) != One || PAIR (One) != 0x2201) { Return (Zero) }
+    If (BTRY != 0x100 || (!OWND && !COWN) || !CPOK () || \_SB.INOU.ECRR (0x741) != One || PAIR (One) != 0x2201) { Return (Zero) }
     If (COWN && !CBOK ()) { Return (Zero) }
     Local0 = SNAP ()
     If (SizeOf (Local0) != 50) { Return (Zero) }
@@ -434,11 +506,13 @@ Method (FANB, 1, Serialized)
     If (\_SB.INOU.ECRR (0x7C5) != Zero || \_SB.INOU.ECRR (0x751) != Arg0 ||
         \_SB.PC00.LPCB.EC0.XCIN != PSRC) { Return (Zero) }
     Local3 = Arg0 ^ 0x40
+    BTRY = Local3
     \_SB.INOU.ECRW (0x751, Local3)
     If (\_SB.INOU.ECRR (0x751) != Local3) { Return (Zero) }
     BOWN = Local3 & 0x40
     If (Local5 && !A0OK (Local3)) { Return (Zero) }
     If (COWN && !CBOK ()) { Return (Zero) }
+    BTRY = 0x100
     Return (One)
 }
 #endif
@@ -446,7 +520,7 @@ Method (SCAS, 3, Serialized)
 {
     // Fixed profile index and OEM values only. No user-supplied EC address.
 #ifdef F1_DUAL
-    If ((!OWND && !COWN) || !CPOK () || \_SB.INOU.ECRR (0x741) != One) { Return (Zero) }
+    If (BTRY != 0x100 || (!OWND && !COWN) || !CPOK () || \_SB.INOU.ECRR (0x741) != One) { Return (Zero) }
     If (COWN) {
         If (!CCHK ()) { Return (Zero) }
     } ElseIf (!OWND) { Return (Zero) }

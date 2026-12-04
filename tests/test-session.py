@@ -26,7 +26,7 @@ assert 'F1ConsoleColdStart' in service and 'CBEG' in driver and 'CCTX' in driver
 session_source = (here.parent / 'src/session/Session.hpp').read_text()
 assert 'ramHi==v.ramHi' in session_source
 session_aml_source = (here.parent / 'src/session/session.asl').read_text()
-assert re.search(r'Name \(RVER,\s*19\)', session_aml_source)
+assert re.search(r'Name \(RVER,\s*24\)', session_aml_source)
 assert 'Method (F1PR, 0, Serialized)' in session_aml_source
 assert 'ECRW (0x7C5, Zero)' in session_aml_source
 assert 'ECRR (0xF10)' in session_aml_source
@@ -72,7 +72,13 @@ empty80, empty00, emptyA0 = bytes([128])+bytes(49), bytes(50), bytes([0xA0])+byt
 cold_start = bytes([0x80,0x3C,0x3C])+bytes(47)
 cold_start00 = bytes([0x00,0x3C,0x3C])+bytes(47)
 cold_zen = bytes([0xA0,0x1e,0x28])+bytes(47)
+cold_wake = bytes([0xA0,0x3c,0x3c])+bytes(47)
+wake_oem = bytes.fromhex('A03C3C000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000010000323209AE093C')
 zen_oem = bytes.fromhex('A01E28000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000011000323209690928')
+unplug_oem = bytes.fromhex('001E28363C4146494B4D4F51FFFFFFFFFFFFFF002D394042484A4C4E50FFFFFFFFFFFF00323C4664788CA0AAC8C8C8C8C8C8C8010000323209890928')
+# F1OC includes the omitted F10 byte. Keep live duty/tach out of the identity.
+unplug_staged = unplug_oem[:19]+unplug_oem[20:51]
+assert unplug_staged==gaming[:1]+office[1:3]+gaming[3:] and unplug_oem[19]==0 and unplug_oem[51:54]==bytes([1,0,0])
 report_sample = '126C010000803C3C00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000012201'
 cold00_sample = '126C010000003C3C00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000012201'
 cold00_mark = '1201006C3C3C3C0000000000'
@@ -97,13 +103,16 @@ assert markers(bytes.fromhex(a0_battery_sample))==bytes.fromhex(a0_mark)
 assert (bytes.fromhex(a0_sample)[2],bytes.fromhex(a0_sample)[4],bytes.fromhex(a0_sample)[56],
         bytes.fromhex(a0_sample)[57],bytes.fromhex(a0_sample)[58],bytes.fromhex(a0_sample)[59])==(0,0,0,0,0x22,1)
 args=sys.argv[1:]
+fan_edge_only='--fan-edge-only' in args
+if fan_edge_only:
+    args.remove('--fan-edge-only')
 rescue_f12='--rescue-f12' in args
 if rescue_f12:
     args.remove('--rescue-f12')
 engine_only=args==['--engine-only']
 if not engine_only:
     if len(args) not in (2, 3):
-        sys.exit('usage: test-session.py --engine-only | IASL ACPIEXEC [--rescue-f12] [SSDT-F1-PROFILE.aml]')
+        sys.exit('usage: test-session.py --engine-only | IASL ACPIEXEC [--rescue-f12] [--fan-edge-only] [SSDT-F1-PROFILE.aml]')
     iasl, acpiexec = args[:2]
     table=(Path(args[2]) if len(args)==3 else here.parent/'build/SSDT-F1-PROFILE.aml').resolve(strict=True)
     keymap = table.with_name('SSDT-F1-PWRB.aml').read_bytes()
@@ -120,6 +129,10 @@ if not engine_only:
 def simulated_aml(d,empty,ram_hi,battery,cold=False,cold_target=None,cold_boost=False,zen_failure=False):
     cold_origin=empty if cold else cold_start
     zen=cold and empty==cold_zen
+    wake=cold and empty==cold_wake
+    header=' '.join(f'0x{v:02X}' for v in empty[:3])
+    begin='F5DG.CBEG '+header+' 1'
+    ready='F5DG.WRDY '+header+' 1'
     # Include a read/write spy behind the same OEM methods as the production DSDT.
     source=r'''DefinitionBlock ("", "DSDT", 2, "F1", "F5Sim", 1) {
 Scope (\_SB) {
@@ -131,9 +144,13 @@ Device (PC00) { Name (_HID,"FIV0002") Device (LPCB) { Name (_ADR,0)
 Device (INOU) { Name (_HID,"FIV0004") Name (ERAM,Buffer(4096){}) Name (NWRT,Zero)
  Name (DROP,Zero) Method (INJT,2) { ERAM[Arg0]=Arg1 Return(One) }
  Method (FAIL,0) { DROP=One Return(One) }
+ Name (FEVT,Zero) Name (MISS,Zero)
+ Method (FEDG,1) { FEVT=Arg0 Return(One) }
  Method (RSTN,0) { NWRT=Zero Return(Zero) }
- Method (ECRR,1) { Return (DerefOf (ERAM[Arg0])) }
- Method (ECRW,2) { NWRT++ If (!DROP) { ERAM[Arg0]=Arg1 } Return(Arg1) }
+ Method (ECRR,1) { If (MISS && Arg0==0x751) { MISS=Zero Return(0x100) } Return (DerefOf (ERAM[Arg0])) }
+ Method (ECRW,2) { NWRT++ If (!DROP && !(FEVT==3 && Arg0==0x751)) { ERAM[Arg0]=Arg1 }
+  If (FEVT && Arg0==0x751) { \_SB.PC00.LPCB.EC0.XCIN ^= One
+    If (FEVT==One) { MISS=One } FEVT=Zero } Return(Arg1) }
 }
 Device (AMW0) { Name (_HID,"FIV0005") Name (BAD0,Zero) Name (BAD1,Zero)
  Method (RKBC,2) { If (BAD0) { Return(Buffer(2){0xFE,0xFE}) }
@@ -156,6 +173,10 @@ External (\_SB.F5DG.CTXT,MethodObj) External (\_SB.F5DG.COOL,MethodObj)
 External (\_SB.F5DG.MARK,MethodObj) External (\_SB.F5DG.OWND,IntObj)
 External (\_SB.F5DG.KEYS,MethodObj)
 External (\_SB.F5DG.F1OC,MethodObj)
+External (\_SB.F5DG.XFER,MethodObj)
+Method (XCHK,3) { Local0=\_SB.F5DG.CTXT()
+ If (Arg2) { Local0[23]=DerefOf(Local0[23]) ^ One }
+ Return (\_SB.F5DG.XFER(Arg0,Arg1,Local0)) }
 Method (ZOEM,0) { Return (\_SB.F5DG.F1OC()==Buffer(60){OEMBYTES}) }
 Method (KVAL,0) { Local0=\_SB.F5DG.KEYS() CreateQWordField(Local0,0,KLOW) Return(KLOW) }
 Method (WVAL,0) { Local0=\_SB.F5DG.KEYS() CreateQWordField(Local0,8,KHIG) Return(KHIG) }
@@ -179,12 +200,16 @@ Method (F12K,1) { \_SB.PC00.LPCB.PS2K.RKAE(Arg0) Return(One) }
         initial={0x751:empty[0],0x741:1,0x783:empty[1],0x784:empty[2]}
         if zen:
             initial.update({0x7c5:0x10,0x75b:50,0x75c:50,0x464:9,0x465:0x69,0x46c:9,0x46b:0x28})
+        if not zen:
+            initial.update({0x75b:50,0x75c:50,0x464:9,0x465:0xae,0x46c:9,0x46b:0x3c})
         cold_init=' '.join(rf'\_SB.INOU.ERAM[0x{a:X}]={v}' for a,v in initial.items())+r' Return(\_SB.INOU.NWRT) }'
         assert init in source
         source=source.replace(init,cold_init)
-    source=source.replace('STARTMODE',str(empty[0])).replace('RAMHI',str(ram_hi)).replace('OEMBYTES',','.join(map(str,zen_oem)))
+    source=source.replace('STARTMODE',str(empty[0])).replace('RAMHI',str(ram_hi)).replace('OEMBYTES',','.join(map(str,wake_oem if wake else zen_oem)))
     console_values=list(console_profiles.values())
     cases=[image(v,g,r,ram_hi) for v,g,r in [(empty,0,0),(office,1,4),(gaming,1,4),(empty,1,0)] + [(v,1,4) for v in console_values]]
+    unplug_case=cold and empty==cold_start and cold_target==gaming
+    staged=unplug_staged
     if cold:
         if battery or (cold_boost and cold_target is not None) or (not cold_boost and cold_target not in console_values):
             raise ValueError('cold AML checks require an AC target profile')
@@ -193,6 +218,9 @@ Method (F12K,1) { \_SB.PC00.LPCB.PS2K.RKAE(Arg0) Return(One) }
         cases += [image(bytes([cold_origin[0]|0x40])+cold_origin[1:],1,0,0)]
         if zen:
             cases.append(cases[0][:3]+b'\x10'+cases[0][4:])
+        if unplug_case:
+            staged_case=len(cases)
+            cases.extend([image(staged,1,0,0), image(gaming,1,4,ram_hi)[:-1]+b'\0'])
     if battery:
         source=source.replace('XCIN=One','XCIN=Zero')
         cases=[v[:-1]+b'\0' for v in cases]
@@ -209,14 +237,30 @@ Method (F12K,1) { \_SB.PC00.LPCB.PS2K.RKAE(Arg0) Return(One) }
         check(f'F5DG.SCAS 0x{i:X} 0x{a:X} 0x{b:X}',expected)
     def fan(raw,ok=1):
         check(f'F5DG.FANB 0x{raw:X}',ok)
-    check('INIT',0);check('F5DG.RVER',19);check('CMPR '+('17' if zen else '0'));check('TIME',0);check('INOU.NWRT',0)
+    check('INIT',0);check('F5DG.RVER',24);check('CMPR '+('17' if zen else '0'));check('TIME',0);check('INOU.NWRT',0)
     supply=0 if battery else 1
     if cold:
-        check('DCON 0');check('F5DG.GATE 1',0);check('F5DG.CBEG '+f'0x{cold_origin[0]:02X}',0)
+        check('DCON 0');check('F5DG.GATE 1',0);check(begin,0)
         check('DCON 1');check('F5DG.GATE 2',0)
-        check('PROT 0x10');check('F5DG.CBEG '+f'0x{cold_origin[0]:02X}',0);check('PROT 0')
+        check('PROT 0x10');check(begin,0);check('PROT 0')
+        if wake:
+            check('ZOEM');check(ready);check('F5DG.ZRDY',0);check('F5DG.ZREC',0)
+            check('F5DG.CBEG 0xA0 0x1E 0x28 1',0)
+            check('DCON 0');check(ready,0);check('DCON 1')
+            check('MMRK 2');check(begin,0);check('MMRK 0')
+            check('FOWN 1');check(ready,0);check('FOWN 0')
+            for a,b,v in ((0x741,0x21,1),(0x7c5,0x10,0),(0x7c6,4,0),(0xf10,1,0),(0x783,30,60),
+                          (0x784,40,60),(0x75b,0,50),(0x75c,201,50)):
+                check(f'INOU.INJT {a} {b}');check(ready,0);check(begin,0);check(f'INOU.INJT {a} {v}')
+            # An unpaired but structurally blank origin can be identified, never leased.
+            check('INOU.INJT 0x783 20');check('F5DG.WRDY 0xA0 20 60 1');check('F5DG.CBEG 0xA0 20 60 1',0)
+            check('INOU.INJT 0x783 60')
+            check('INOU.INJT 0x465 180');check('INOU.INJT 0x75C 68');check(ready)
+            check('INOU.INJT 0x465 0xAE');check('INOU.INJT 0x75C 50')
+            check('F5DG.PRST',0);check('INOU.NWRT',0)
         if zen:
-            check('F5DG.ZRDY',0);check('F5DG.CBEG 0xA0',0);check('PROT 0x10')
+            check('F5DG.ZRDY',0);check(ready);check(begin);check('F5DG.CEND');check('INOU.NWRT',0)
+            check('F5DG.CBEG 0xA0 0x3C 0x3C 1',0);check('PROT 0x10')
             check('ZOEM');check('F5DG.ZRDY')
             check('DCON 0');check('F5DG.ZREC',0);check('DCON 1')
             check('MMRK 2');check('F5DG.ZREC',0);check('MMRK 0')
@@ -234,13 +278,13 @@ Method (F12K,1) { \_SB.PC00.LPCB.PS2K.RKAE(Arg0) Return(One) }
             check('F5DG.ZREC',2 if zen_failure else 1);check('F5DG.ZREC',0);check('INOU.NWRT',1)
             check('INOU.ECRR 0x741',1);check('F5DG.ZRDY',0 if zen_failure else 1)
             if zen_failure:
-                check('F5DG.CBEG 0xA0',0);check('F5DG.PRST',4);check('ZOEM')
+                check(begin,0);check('F5DG.PRST',4);check('ZOEM')
         if cold_origin[0]==0:
             check('SELR 0x80')
-            check('F5DG.CBEG 0x00',0)
+            check(begin,0)
             check('SELR 0')
-            check('MMRK 1');check('F5DG.CBEG 0x00',0);check('MMRK 0')
-            check('FOWN 1');check('F5DG.CBEG 0x00',0);check('FOWN 0')
+            check('MMRK 1');check(begin,0);check('MMRK 0')
+            check('FOWN 1');check(begin,0);check('FOWN 0')
         check('INOU.NWRT',int(zen))
     else:
         check('DCON 0');check('F5DG.GATE 1',0);check('DCON 1');check('F5DG.GATE 2',0)
@@ -257,13 +301,14 @@ Method (F12K,1) { \_SB.PC00.LPCB.PS2K.RKAE(Arg0) Return(One) }
     def stage(src,dst):
         for i in itertools.chain(range(3,50),[0]):
             if src[i]!=dst[i]: cas(i,src[i],dst[i])
-    def move(src,dst):
+    def move(src,dst,src_ram=None):
         # Mirror Session::move: lower PL first, disable RAM, stage cooling,
         # then raise PL after the full curve is active.
         boosted=src[0] & 0x40
         target=bytes([dst[0] | boosted])+dst[1:]
         is_empty=dst in (empty80,empty00,emptyA0)
         current=list(src)+[0 if src in (empty80,empty00,emptyA0,cold_origin) else 4]
+        if src_ram is not None: current[50]=src_ram
         def change(i,value):
             if current[i]!=value:
                 cas(i,current[i],value)
@@ -282,7 +327,7 @@ Method (F12K,1) { \_SB.PC00.LPCB.PS2K.RKAE(Arg0) Return(One) }
             change(i,target[i])
         assert bytes(current[:50])==target
     def restore_cold(src,dst):
-        anchor=office if dst==cold_zen else gaming
+        anchor=next(p for p in console_values if p[1:3]==dst[1:3])
         if src!=anchor:
             move(src,anchor)
         current=list(anchor)+[4]
@@ -303,14 +348,46 @@ Method (F12K,1) { \_SB.PC00.LPCB.PS2K.RKAE(Arg0) Return(One) }
         linuxSteps=[]
     elif cold:
         check('CMPR 0')
-        check(f'F5DG.CBEG 0x{cold_origin[0]:02X}')
+        check(begin)
         check('F5DG.CCHK')
         check('INOU.NWRT',int(zen))
-        if zen:
+        if unplug_case:
+            move(cold_origin,office);check('CMPR 1')
+            cas(50,4,0);stage(office,gaming);check(f'CMPR {staged_case}')
+            check('INOU.RSTN',0);check('DCON 0');check('F5DG.CCHK',0)
+            cas(50,0,4,0);fan(0,0);check('F5DG.CEND',0);check('INOU.NWRT',0)
+            check('XCHK 1 0 0',0);check('XCHK 1 1 1',0)
+            check('INOU.INJT 0xF10 1');check('XCHK 1 1 0',0);check('INOU.INJT 0xF10 0')
+            check('MMRK 2');check('XCHK 1 1 0',0);check('MMRK 0')
+            check('F5DG.PSRC',1);check('XCHK 1 1 0');check('F5DG.PSRC',0)
+            check('F5DG.CCHK');check('INOU.NWRT',0)
+            move(staged,gaming,src_ram=0);check(f'CMPR {staged_case+1}')
+            check('DCON 1');check('XCHK 0 1 0');check('CMPR 2')
+            restore_cold(gaming,cold_origin);check('CMPR 0')
+        if zen or wake:
             check('INOU.INJT 0xF10 1');check('F5DG.CCHK',0)
-            fan(0xA0,0);cas(3,0,office[3],0);check('INOU.NWRT',1)
+            fan(0xA0,0);cas(3,0,office[3],0);check('INOU.NWRT',int(zen))
             check('INOU.INJT 0xF10 0');check('F5DG.CCHK')
         if cold_boost:
+            if zen:
+                # Lose the immediate EC echo on enable; lose the final proof on
+                # disable. Both operations reached hardware exactly once.
+                check('INOU.RSTN',0);check('INOU.FEDG 1');fan(0xA0,0)
+                check('INOU.ECRR 0x751',0xe0);check('F5DG.BOWN',0);check('F5DG.BTRY',0xe0)
+                check('XCHK 1 1 0',0);check('XCHK 1 65 1',0)
+                check('INOU.INJT 0xf10 1');check('XCHK 1 65 0',0);check('INOU.INJT 0xf10 0')
+                check('F5DG.BTRY',0xe0);check('XCHK 1 65 0');check('F5DG.BOWN',0x40)
+                check('F5DG.BTRY',0x100);check('F5DG.CCHK');check('INOU.NWRT',1)
+                check('INOU.FEDG 2');fan(0xe0,0);check('F5DG.BTRY',0xa0)
+                check('XCHK 0 1 0');check('CMPR 0');check('F5DG.BTRY',0x100);check('INOU.NWRT',2)
+                # A matching live bit with NO journal is not ours.
+                check('SELR 0xe0');check('XCHK 1 65 0',0);check('SELR 0xa0')
+                # Hardware rejected the write. Only the old selector is proven;
+                # authorize a retry without attributing the rejected On to EC.
+                check('INOU.FEDG 3');fan(0xa0,0);check('F5DG.BTRY',0xe0)
+                check('XCHK 1 65 0',0);check('XCHK 1 1 0');check('F5DG.BOWN',0)
+                fan(0xa0);check('F5DG.BOWN',0x40);check('INOU.NWRT',4)
+                fan(0xe0);check('DCON 1');check('XCHK 0 1 0');check('CMPR 0')
             fan(cold_origin[0])
             check('CMPR 16')
             check('F5DG.CCHK')
@@ -338,8 +415,40 @@ Method (F12K,1) { \_SB.PC00.LPCB.PS2K.RKAE(Arg0) Return(One) }
             check('F5DG.CCHK')
             check('F5DG.CEND')
             check('F5DG.CCHK',0)
+        if zen and cold_boost:
+            # Replay the wake report after a released lease, not as a preset.
+            check('DCON 0');check('INOU.RSTN',0)
+            for addr in (0x75b,0x75c,0x464,0x465,0x46c): check(f'INOU.INJT {addr} 0')
+            check('INOU.INJT 0x46b 40')
+            dc_ready='F5DG.WRDY '+header+' 0'
+            dc_begin='F5DG.CBEG '+header+' 0'
+            check(ready,0);check(begin,0);check(dc_ready)
+            check('F5DG.ZRDY',0);check('F5DG.ZREC',0)
+            for addr,value in ((0x741,0x21),(0xf10,1),(0x7c5,0x10),(0x7c6,4),(0x75b,50)):
+                check(f'INOU.INJT {addr} {value}');check(dc_begin,0);check(f'INOU.INJT {addr} {int(addr==0x741)}')
+            check('INOU.INJT 0x464 255');check('INOU.INJT 0x465 255');check(dc_ready,0)
+            check('INOU.INJT 0x464 0');check('INOU.INJT 0x465 0')
+            check(dc_begin);check('F5DG.PSRC',0);check('INOU.NWRT',0)
+            # App changes preset on battery with boost on. Plug in mid-table.
+            move(cold_origin,office);fan(office[0]);cas(50,4,0)
+            partial=bytearray(office);partial[0]|=0x40
+            i=next(i for i in range(3,50) if office[i]!=gaming[i])
+            cas(i,partial[i],gaming[i]);partial[i]=gaming[i]
+            check('DCON 1');check('F5DG.CCHK',0);check('XCHK 0 65 0')
+            move(bytes(partial),gaming,src_ram=0);fan(gaming[0]^0x40)
+            # Sleep restores the original Zen blank. Unplug after clearing the
+            # first byte, then restore via the known curve on the new supply.
+            move(gaming,office);cas(50,4,0);cas(3,office[3],0)
+            partial=bytearray(office);partial[3]=0
+            check('DCON 0');check('F5DG.CCHK',0);check('XCHK 1 1 0')
+            move(bytes(partial),office,src_ram=0);restore_cold(office,cold_origin)
+            check('F5DG.CEND');check('F5DG.OWND',0);check('F5DG.COWN',0);check('F5DG.PSRC',255)
+            check('F5DG.BOWN',0);check('F5DG.BTRY',256);check(dc_ready);check('F5DG.PRST',5)
         linuxSteps=[]
     else:
+        check(f'DCON {1-supply}');check(f'XCHK {supply} 1 0',0)
+        check(f'XCHK {supply} 0 1',0);check(f'XCHK {supply} 0 0');check('INOU.NWRT',3)
+        check(f'DCON {supply}');check(f'XCHK {1-supply} 0 0')
         stage(empty,office);check('F5DG.COOL',2);cas(50,0,4)
         cas(1,0,60,0);cas(2,0,40);cas(1,0,30);check('CMPR 1');cas(0,0xa0,0,0)
         fan(0xa0);check('INOU.ECRR 0x751',0xe0);cas(50,4,0)
@@ -402,12 +511,19 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run([str(sync_exe)],check=True)
     if engine_only:
         sys.exit(0)
+    if fan_edge_only:
+        simulated_aml(d,cold_zen,0,False,cold=True,cold_boost=True)
+        sys.exit(0)
     for battery in (True,False):
         simulated_aml(d,empty80,0x22,battery)
         simulated_aml(d,empty00,0,battery)
         simulated_aml(d,emptyA0,0,battery)
-    for origin in (cold_start,cold_start00,cold_zen):
+    for origin in (cold_wake,cold_start,cold_start00,cold_zen):
         for target in console_profiles.values():
             simulated_aml(d,origin,0,False,cold=True,cold_target=target)
         simulated_aml(d,origin,0,False,cold=True,cold_boost=True)
     simulated_aml(d,cold_zen,0,False,cold=True,cold_boost=True,zen_failure=True)
+    for selector,ref in itertools.product((0,0x80,0xa0),console_profiles.values()):
+        origin=bytes([selector])+ref[1:3]+bytes(47)
+        if origin not in (cold_wake,cold_start,cold_start00,cold_zen):
+            simulated_aml(d,origin,0,False,cold=True,cold_target=office if ref!=office else gaming)

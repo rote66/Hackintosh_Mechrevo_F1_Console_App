@@ -37,7 +37,8 @@ class F1Profile : public IOService {
     }
     bool integer(const char *key,UInt32 &v) { return dev->evaluateInteger(key,&v)==kIOReturnSuccess; }
     bool call(const char *key,const unsigned *values,unsigned n) {
-        OSObject *args[3]={}; bool ok=true;
+        OSObject *args[4]={}; bool ok=true;
+        if (n>sizeof(args)/sizeof(args[0])) return false;
         for (unsigned i=0;i<n;++i) { args[i]=OSNumber::withNumber(values[i],32); if (!args[i]) ok=false; }
         UInt32 v=0; ok=ok && dev->evaluateInteger(key,&v,args,n)==kIOReturnSuccess && v!=0;
         for (unsigned i=0;i<n;++i) OSSafeReleaseNULL(args[i]);
@@ -104,9 +105,10 @@ public:
     void delay(unsigned n) { IOSleep(n); }
     bool count(unsigned &v) { return integer("BCNT",v); }
 #ifdef F1_RESIDENT
-    UInt32 lastKeySerial=~0U;
+    UInt32 lastKeySerial=~0U,lastModeCount=~0U;
     bool keys(unsigned &mode,unsigned &fan) {
         UInt32 v[4]; if (!block("KEYS",v,sizeof(v))) return false;
+        if (lastModeCount!=v[0]) { lastModeCount=v[0]; event("F1ModeKeys",v[0]); }
         if (lastKeySerial!=v[2]) {
             lastKeySerial=v[2];
             event("F1FanKeys",v[1]); event("F1WmiEvents",v[2]); event("F1LastWmi",v[3]);
@@ -115,7 +117,14 @@ public:
     }
     bool fanToggle(unsigned expected) { return call("FANB",&expected,1); }
     void fanState(const char *state) { setProperty("F1FanBoost",state); }
-    bool coldLease(UInt32 selector) { return power() && !aborted() && call("CBEG",&selector,1); }
+    bool coldLease(const f1::Image &image) {
+        unsigned args[]={image.b[0],image.b[1],image.b[2],unsigned(boundSource)};
+        return power() && !aborted() && call("CBEG",args,4);
+    }
+    bool wakeReady(const f1::Image &image) {
+        unsigned args[]={image.b[0],image.b[1],image.b[2],unsigned(boundSource)};
+        return power() && !aborted() && call("WRDY",args,4);
+    }
     bool zenReady() { return power() && !aborted() && call("ZRDY",nullptr,0); }
     bool recoverZenProtection(UInt32 &result) {
         return power() && !aborted() && dev->evaluateInteger("ZREC",&result)==kIOReturnSuccess;
@@ -128,7 +137,30 @@ public:
         setProperty("F1ConsoleFanProtectionRecovery",status);
     }
     bool borrowedCheck() { return power() && call("CCHK",nullptr,0); }
+    bool transferOwner(int previous,bool borrowed,bool boosted,const f1::Context &actual) {
+        OSObject *args[]={OSNumber::withNumber(unsigned(previous),32),
+            OSNumber::withNumber(unsigned(borrowed)|(boosted?0x40u:0u),32),
+            OSData::withBytes(&actual,sizeof(actual))};
+        UInt32 result=0;
+        const bool ok=args[0] && args[1] && args[2] && !aborted() && source()==actual.ac &&
+            dev->evaluateInteger("XFER",&result,args,3)==kIOReturnSuccess && result==1;
+        for (auto &arg:args) OSSafeReleaseNULL(arg);
+        return ok;
+    }
+    bool profileOwner(int supply,bool borrowed,bool boosted) {
+        UInt32 owner=0,cold=0,bound=0,fan=0;
+        return power() && !aborted() && integer("OWND",owner) && owner==unsigned(!borrowed) &&
+            integer("COWN",cold) && cold==unsigned(borrowed) && integer("PSRC",bound) &&
+            bound==unsigned(supply) && integer("BOWN",fan) && fan==(boosted?0x40u:0u) &&
+            (!borrowed || borrowedCheck());
+    }
     bool coldRelease() { return power() && call("CEND",nullptr,0); }
+    bool releasedOwner() {
+        UInt32 owner,cold,bound,fan,attempt;
+        return integer("OWND",owner) && !owner && integer("COWN",cold) && !cold &&
+            integer("PSRC",bound) && bound==0xff && integer("BOWN",fan) && !fan &&
+            integer("BTRY",attempt) && attempt==0x100;
+    }
     bool borrowedRead(f1::Context &c) {
         OSObject *result=nullptr;
         const auto rc=dev->evaluateObject("CCTX",&result);
@@ -169,6 +201,7 @@ public:
         text[sizeof(text)-1]=0; setProperty(key,text);
     }
     void save(const char *key,const f1::Context *c) { hexProperty(key,c); }
+    void clearWakeSample() { removeProperty("F1WakeScan"); }
     bool readMarks(f1::Markers &out) {
         f1::Markers a{},b{};
         if (!block("MARK",&a,sizeof(a))) return false;
@@ -192,7 +225,7 @@ public:
         f1::Markers m{}; char key[32]; snprintf(key,sizeof(key),"%sRKBC",tag);
         bool ok=readMarks(m);
         hexProperty(key,ok?&m:nullptr);
-        return ok && m.matches(c) && m.coldMatches(c.image.b[0]);
+        return ok && m.matches(c) && m.coldMatches(c.image);
     }
     bool a0Marks(const f1::Context &c,const char *tag) {
         f1::Markers m{}; char key[32]; snprintf(key,sizeof(key),"%sRKBC",tag);
@@ -268,7 +301,7 @@ public:
 
             const auto result=f1::applyExplicitPreset(value,
                 [&](const f1::ExplicitPreset &preset) {
-                    return power() && residentConsoleSet(preset.command,preset.value);
+                    return residentConsoleSet(preset.command,preset.value);
                 },
                 [&](const f1::ExplicitPreset &preset) {
                     if (control.profile()!=preset.target) return false;
@@ -329,7 +362,6 @@ public:
             return residentConsoleSet(command,value);
         }
 #endif
-        if (!power()) return false;
         UInt32 readback=0;
         if (!residentConsoleSet(command,value)) { publishConsoleState(); return false; }
         if (!strcmp(command,"touchpad_hotkey")) return true;
@@ -415,7 +447,7 @@ public:
         if (!IOService::start(p) || !(dev=OSDynamicCast(IOACPIPlatformDevice,p))) return false;
         UInt32 v=0;
 #ifdef F1_DUAL
-        const UInt32 expectedVersion=19;
+        const UInt32 expectedVersion=24;
 #else
         const UInt32 expectedVersion=8;
 #endif

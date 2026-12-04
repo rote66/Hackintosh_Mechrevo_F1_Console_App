@@ -155,7 +155,7 @@ def run_case(mode, setup=0, expected_result=0, label=None):
 
         check(f'INIT {mode} {setup}', 0)
         check(f'STAT 0x10 {setup}')
-        check('F5DG.RVER', 19)
+        check('F5DG.RVER', 24)
         check('F5DG.F1PR', expected_result, strict=True)
         write_count = 1 if expected_result in (1, 2) else 0
         check('INOU.NWRT', write_count)
