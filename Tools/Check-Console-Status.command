@@ -55,6 +55,19 @@ console_diagnostics() {
     fi
 
     echo '--- 硬件状态解释（只读） ---'
+    case "$state" in
+        checking-power-transition) echo '正在核对硬件状态。已接受的 Fn+F5 会在当前供电下继续，不必重新按键或插回电源。';;
+        recovering-console-profile) echo 'App 切档未确认。供电稳定后核对现场并恢复上次确认的档位，无需切回原供电；不会重放失败的请求。';;
+        checking-sleep-restore) echo '睡眠还原遇到供电变化。供电稳定后核对现场、完成曲线还原并交还控制权，不重放睡前按键。';;
+        checking-fan-transition) echo '正在核对强冷实际开关。确认已达到目标就不再写入；不会把满速读数当作切档成功。';;
+        switch-interrupted-waiting-ac) echo '切档期间供电发生变化，已停写。接回电源后将核对现场，吻合才恢复先前档位；这次按键不会重放。';;
+        switch-interrupted-waiting-battery) echo '切档期间供电发生变化，已停写。恢复电池供电后将核对现场，吻合才恢复先前档位；这次按键不会重放。';;
+        switch-recovery-owner-unconfirmed|switch-recovery-unconfirmed) echo '未能确认中断现场或恢复结果，已停用切档；不要反复按键。';;
+        switch-failed-unconfirmed) echo '驱动已加载，但没有确认本次切档或回滚成功；先前 verified 的 Fn+F5 回执不属于这次失败的切换。';;
+    esac
+    if [[ $state == blank-curve-no-restorable-power-pair ]]; then
+        echo '驱动已识别空曲线。采样时两项功耗没有匹配同一个原厂档位，不能保证切档后恢复，因此保持只读。'
+    fi
     if [[ $hardware =~ (^|;)ec:([0-9]+)(;|$) ]]; then
         mask=$((10#${BASH_REMATCH[2]}))
         if (( (mask & 1) == 0 )); then
@@ -126,6 +139,10 @@ console_diagnostics() {
     fi
     if [[ $initial_a == "$known_cold_003c_context" && $initial_b == "$known_cold_003c_context" && $initial_rkbc == 1201006C3C3C3C0000000000 ]]; then
         echo 'F1InitialA/B 与 F1InitialRKBC 完全匹配 00/3C 冷启动捕获形状；这是字节签名，不证明已加载 kext 版本或当前请求能力，也不授权写入。'
+    fi
+    if [[ $initial_a == "$initial_b" && $initial_a == "${known_cold_context/126C01000080/126C010000A0}" && $initial_rkbc == 1201A06C3C3C3C0000000000 ]]; then
+        echo '本次扫描匹配 A0/3C/3C 空表，保护字节为 0；不是已应用禅模式子档，也不是雷电故障证据。能否请求切档请看驱动状态与数值型 F1ConsoleColdStart。'
+        echo 'F1BootScan / F1WakeScan 分别是驱动启动后、最近一次睡眠后首次通过基础核对的扫描；缺失的一方不能用 F1InitialA/B 补作时间证据。'
     fi
     if [[ $initial_a == "$initial_b" && ( $initial_a == "$a0_context" || $initial_a == "$a0_battery_context" ) && $initial_rkbc == 1200A06C0000000000000000 ]]; then
         if [[ $initial_a == "$a0_battery_context" ]]; then
@@ -224,10 +241,10 @@ console_loaded_kext_diagnostics() {
         return 0
     fi
     printf '来源=%s  bundle=local.mechrevo.F1Profile  version=%s  UUID=%s\n' "$source" "$version" "$uuid"
-    if [[ $version == 0.9.11 ]]; then
-        echo '本包预期 kext=0.9.11；本次加载版本号匹配。'
+    if [[ $version == 0.9.18 ]]; then
+        echo '本包预期 kext=0.9.18；本次加载版本号匹配。'
     else
-        echo "本包预期 kext=0.9.11；本次实际加载版本=${version}。"
+        echo "本包预期 kext=0.9.18；本次实际加载版本=${version}。"
     fi
     if [[ $uuid == unreported ]]; then
         echo '当前来源未提供可识别 UUID；不能用能力签名补作版本或二进制身份证明。'

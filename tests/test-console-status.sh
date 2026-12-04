@@ -31,7 +31,7 @@ mock_kext_snapshot=$(printf '%s\n' \
 loaded_kext_summary=$(console_loaded_kext_diagnostics)
 for expected in \
     '来源=kmutil  bundle=local.mechrevo.F1Profile  version=0.9.6  UUID=0123456789ABCDEF0123456789ABCDEF' \
-    '本包预期 kext=0.9.11；本次实际加载版本=0.9.6。'; do
+    '本包预期 kext=0.9.18；本次实际加载版本=0.9.6。'; do
     [[ $loaded_kext_summary == *"$expected"* ]] || { echo "missing loaded kext evidence: $expected" >&2; exit 1; }
 done
 
@@ -99,6 +99,15 @@ armed="126C010004${gmng}0401002201"
 make_report() {
     printf '只读驱动与 OSD 状态；没有按键、等待或写入。\n版本标记=%s   状态=unrecognized-image-or-controls   回执=0:ready\n控制台 ABI=%s   控制台能力=performance:0,1,2;zen_db:20,30,40   硬件能力=%s\n%s\n"F1ConsoleHardwareCapabilities" = "%s"\n"F1ConsoleAcAutoPower" = 0\n%s\n"F1InitialA" = "%s"\n"F1InitialB" = "%s"\n"F1InitialRKBC" = "%s"\n"F1Verified" = "%s"\n"F1Armed" = "%s"\n' "${3:-resident-v3,console-v1}" "${4:-1}" "${8:-ec:14}" "${5:-}" "${8:-ec:14}" "${7:-}" "$1" "$2" "${6:-1200006C00000000363CC800}" "$verified" "$armed"
 }
+
+sample=$(make_report "$initial" "$initial")
+[[ $(console_diagnostics "${sample/unrecognized-image-or-controls/checking-power-transition}") == *'不必重新按键或插回电源'* ]]
+[[ $(console_diagnostics "${sample/unrecognized-image-or-controls/checking-fan-transition}") == *'确认已达到目标就不再写入'* ]]
+[[ $(console_diagnostics "${sample/unrecognized-image-or-controls/switch-interrupted-waiting-ac}") == *'接回电源后将核对现场'* ]]
+[[ $(console_diagnostics "${sample/unrecognized-image-or-controls/recovering-console-profile}") == *'无需切回原供电'* ]]
+[[ $(console_diagnostics "${sample/unrecognized-image-or-controls/checking-sleep-restore}") == *'不重放睡前按键'* ]]
+[[ $(console_diagnostics "${sample/unrecognized-image-or-controls/switch-interrupted-waiting-battery}") == *'恢复电池供电后将核对现场'* ]]
+[[ $(console_diagnostics "${sample/unrecognized-image-or-controls/switch-failed-unconfirmed}") == *'不属于这次失败的切换'* ]]
 
 run_full_utf8_report() {
     local locale=$1 output shell=${BASH:-/bin/bash}
@@ -267,6 +276,7 @@ reported_sample=$(make_report "$observed_a0_1e_28" "$observed_a0_1e_28" resident
     $'"F1ConsoleFirmwarePowerMode" = 0\n"F1ConsoleFirmwarePowerModeReadStatus" = "known-0"' \
     "$observed_a0_1e_28_mark" '' ec:0)
 reported_sample_diagnosis=$(console_diagnostics "$reported_sample")
+[[ $(console_diagnostics "${reported_sample/unrecognized-image-or-controls/blank-curve-no-restorable-power-pair}") == *'驱动已识别空曲线。采样时两项功耗没有匹配同一个原厂档位'* ]]
 zen_ready_report="${reported_sample/unrecognized-image-or-controls/cold-start-ready}"$'\n"F1ConsoleColdStart" = 1'
 [[ $(console_diagnostics "$zen_ready_report") == *'不是已应用 30 dB'* ]]
 [[ $(console_diagnostics "${zen_ready_report/%= 1/= \"1\"}") != *'不是已应用 30 dB'* ]]
@@ -361,6 +371,10 @@ fi
 
 known_cold_context='126C010000803C3C00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000012201'
 known_cold_mark='1201806C3C3C3C0000000000'
+wake_sample=${known_cold_context/126C01000080/126C010000A0}
+wake_report=$(make_report "$wake_sample" "$wake_sample" resident-v3,console-v1 1 '' '1201A06C3C3C3C0000000000')
+[[ $(console_diagnostics "$wake_report") == *'匹配 A0/3C/3C 空表'* ]]
+[[ $(console_diagnostics "${wake_report/1201A06C/1201006C}") != *'匹配 A0/3C/3C 空表'* ]]
 legacy_cold_report=$(console_diagnostics "$(make_report "$known_cold_context" "$known_cold_context" resident-v2 1 '' "$known_cold_mark")")
 for expected in \
     'F1ConsoleColdStart 未发布；缺失不等价于 0。' \

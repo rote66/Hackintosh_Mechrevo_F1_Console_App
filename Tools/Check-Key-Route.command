@@ -16,6 +16,11 @@ PROFILE_098=98527c527dbdf7dead5ca694c5bfe085bdeb8e0829be2ba503048066c7ae6406
 PROFILE_099=567e62105b7199dacaac5c44095bb5889076acc0cf80c6cd47b656ed00fb9dff
 PROFILE_0910=589140eb4bf31863401a3ea229512b2f2421739d0e76206d2174e647992e1626
 PROFILE_0911=4f9bf2afa0e19fde1d6dffd4ecedfb2a8290962f54166f7fc1686b15632e4645
+PROFILE_0912=9d5f29ca382c76755aa49b3b692c4e8461b6192752e33e3b3477cfb8e9a1151b
+PROFILE_0913=16ee6ce12501ecd546fefe11e597380252ce00d82f8baaffc87461fd9154c0fe
+PROFILE_0915=6fdb9266e271ac01e974e460bcd99d5cd91d80c399ebdcd7bb074e3f232097b5
+PROFILE_0916=4c4c50e784c733ce8606e3f4b20904fc5ce18c06e9e99de5a80b3b2a23896d82
+PROFILE_0917=0a34158e9e6889c634fb5b60e82129619d0cf3d396e7811234124b4b5b4d245f
 F12_MACRO=ffff027b00ff00410158
 F12_MAP=653037623d65306665
 RKAE=524b4145
@@ -126,6 +131,11 @@ if [[ $profile_count -eq 1 ]]; then
         "$PROFILE_099") profile_kind='已知 0.9.9（RVER 17/F1PR）';;
         "$PROFILE_0910") profile_kind='已知 0.9.10（RVER 18/电池 A0）';;
         "$PROFILE_0911") profile_kind='已知 0.9.11（RVER 19/接电禅模式）';;
+        "$PROFILE_0912") profile_kind='已知 0.9.12（RVER 20/A0 唤醒）';;
+        "$PROFILE_0913") profile_kind='已知 0.9.13（RVER 21/原厂功耗对）';;
+        "$PROFILE_0915") profile_kind='已知 0.9.15（RVER 22/切档中切换供电）';;
+        "$PROFILE_0916") profile_kind='已知 0.9.16（RVER 23/强冷热键回读）';;
+        "$PROFILE_0917") profile_kind='已知 0.9.17/0.9.18 共用表（RVER 24）';;
         *) profile_kind='未知 SHA-256';;
     esac
     echo "F5Prof SSDT：唯一有效表；${profile_kind}；SHA-256=${profile_hash}"

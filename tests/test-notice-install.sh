@@ -113,6 +113,7 @@ ioreg() {
     fi
     printf '"F1Capabilities" = "%s"\n"F1State" = "%s"\n"F1Notice" = "%s"\n' "${caps:-resident-v1}" "$state" "$notice"
     printf '"F1FanBoost" = "%s"\n"F1FanKeys" = "%s"\n"F1WmiEvents" = "%s"\n"F1LastWmi" = "%s"\n' "$fan" "$keycount" "$wmicount" "$lastwmi"
+    if [[ -n ${mode_count:-} ]]; then printf '"F1ModeKeys" = %s\n' "$mode_count"; fi
     printf '"F1ConsoleVersion" = 1\n"F1ConsoleCapabilities" = "console-v1"\n"F1ConsoleHardwareCapabilities" = "ec:15"\n"F1ConsolePerformance" = 2\n"F1ConsolePresetRequest" = 4\n"F1ConsolePresetTarget" = 2\n"F1ConsolePresetStatus" = "applied"\n"F1InitialA" = "captured-A"\n"F1Armed" = "no"\n'
     if [[ -n $hotkey_seq ]]; then
         printf '"F1ConsoleHotkeyFirmwareSyncSequence" = %s\n' "$hotkey_seq"
@@ -136,6 +137,8 @@ grep -q 'F1ConsoleColdStart' "$t/status" && exit 1
 grep -q 'F1InitialA' "$t/status"
 grep -q '控制台 ABI=1' "$t/status"
 grep -q '硬件能力=ec:15' "$t/status"
+no_gui=yes result_mode=unchanged caps=resident-v3 mode_count=3 bash "$script" --status >"$t/status-f5"
+grep -q 'Fn+F5 固件计数=3（收到按键，不代表已切档）' "$t/status-f5"
 rm -f "$HOME/reads"
 no_gui=yes cold_start=1 caps=resident-v2 bash "$script" --status >"$t/status-cold"
 grep -q 'F1ConsoleColdStart" = 1' "$t/status-cold"

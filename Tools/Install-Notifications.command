@@ -73,6 +73,9 @@ capture() {
     printf '版本标记=%s   状态=%s   回执=%s   最近成功切档耗时(ms)=%s\n' "$(field "$rows" F1Capabilities)" "$(field "$rows" F1State)" "$(field "$rows" F1Notice)" "$(field "$rows" F1WorkMs)"
     if has_capability "$(field "$rows" F1Capabilities)" resident-v3; then
         printf '强冷=%s   Fn+F4 次数=%s   固件事件总数=%s   最近事件(十进制，164=Fn+F4，176=Fn+F5，65535=无)=%s\n' "$(field "$rows" F1FanBoost)" "$(field "$rows" F1FanKeys)" "$(field "$rows" F1WmiEvents)" "$(field "$rows" F1LastWmi)"
+        local modes
+        modes=$(field "$rows" F1ModeKeys)
+        printf 'Fn+F5 固件计数=%s（收到按键，不代表已切档）\n' "${modes:-未发布}"
     fi
 }
 print_readbacks() {
@@ -80,8 +83,9 @@ print_readbacks() {
     abi=$(field "$1" F1ConsoleVersion)
     console_caps=$(field "$1" F1ConsoleCapabilities)
     hardware_caps=$(field "$1" F1ConsoleHardwareCapabilities)
+    grep -E '"F1Fan(Read|Verified(RKBC)?)"' <<< "$1" || :
     printf '控制台 ABI=%s   控制台能力=%s   硬件能力=%s\n' "${abi:-未发布}" "${console_caps:-未发布}" "${hardware_caps:-未发布}"
-    grep -E '"F1(Console(Version|Capabilities|HardwareCapabilities|ProfileEntry|FirmwarePowerMode(ReadStatus)?|ColdStart|Preset(Status|Target|Request)|HotkeyFirmwareSync(Sequence|Target|Status|Reason)|Performance|ZenDb|Boost|UsbS5|TypeCPort|BatteryHealth|TouchpadHotkey|AcAutoPower|KeyboardBacklight|KeyboardPower|BacklightIdle)|Initial(A|B|RKBC)|Armed|BeforeKey|Verified|RecoveryDetail)"' <<< "$1" || :
+    grep -E '"F1(Console(Version|Capabilities|HardwareCapabilities|ProfileEntry|FirmwarePowerMode(ReadStatus)?|ColdStart|Preset(Status|Target|Request)|HotkeyFirmwareSync(Sequence|Target|Status|Reason)|Performance|ZenDb|Boost|UsbS5|TypeCPort|BatteryHealth|TouchpadHotkey|AcAutoPower|KeyboardBacklight|KeyboardPower|BacklightIdle)|Initial(A|B|RKBC)|BootScan|WakeScan|Armed|BeforeKey|Verified|RecoveryDetail)"' <<< "$1" || :
 }
 print_osd_status() {
     local osd_marker osd_value osd_status
