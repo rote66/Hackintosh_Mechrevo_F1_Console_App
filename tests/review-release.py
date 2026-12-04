@@ -126,8 +126,8 @@ with zipfile.ZipFile(pkg) as archive:
     check(b"F1SC" in diagnostic_aml and b"F1RM" in diagnostic_aml,
           "missing USB/runtime telemetry AML NameSegs")
     check(b"F1SP" in aml and b"F1SO" in aml, "missing typed USB S5 prepare AML methods")
-    check(re.findall(rb"\x08RVER\x0a(.)", aml, re.S) == [b"\x13"] and all(s in aml for s in (b"F1PR", b"ZRDY", b"ZREC")),
-          "cold-command AML must advertise exact RVER 19 and both guarded recovery paths")
+    check(re.findall(rb"\x08RVER\x0a(.)", aml, re.S) == [b"\x18"] and all(s in aml for s in (b"F1PR", b"ZRDY", b"ZREC", b"WRDY", b"CLIM", b"XFER", b"BTRY")),
+          "cold-command AML must advertise exact RVER 24 and both guarded recovery paths")
     check(b"F1OC" in aml, "profile AML must publish the independent OEM F1OC sample method")
     targets = ("GLOW", "GMED", "GMNG", "OLOW", "OFFC", "OHIG")
     reference = (root / "ACCEPTANCE.md").read_text(encoding="utf-8")
@@ -174,8 +174,11 @@ with zipfile.ZipFile(pkg) as archive:
         check(reason.encode() in binary, "driver missing USB S5 prepare reason " + reason)
     meta = plistlib.loads(files[kext+"Info.plist"]) if kext+"Info.plist" in files else {}
     check(meta.get("OSBundleLibraries", {}).get("as.vit9696.Lilu") == "1.7.2", "Lilu dependency")
-    check(meta.get("CFBundleVersion") == meta.get("CFBundleShortVersionString") == "0.9.11"
-          and all(s in binary for s in (b"cold-start-ready\0", b"ZREC\0", b"ZRDY\0")), "expected F1Profile 0.9.11 cold-start driver")
+    check(meta.get("CFBundleVersion") == meta.get("CFBundleShortVersionString") == "0.9.18"
+          and all(s in binary for s in (b"cold-start-ready\0", b"ZREC\0", b"ZRDY\0", b"WRDY\0",
+              b"XFER\0", b"checking-power-transition\0", b"checking-fan-transition\0", b"F1ModeKeys\0", b"previous-profile-restored\0",
+              b"checking-sleep-restore\0", b"recovering-console-profile\0")),
+          "expected F1Profile 0.9.18 power-interruption recovery driver")
     check(meta.get("CFBundleVersion") != "0.9.0", "indistinguishable from original driver")
     app_meta = plistlib.loads(files[app+"Info.plist"]) if app+"Info.plist" in files else {}
     check(app_meta.get("CFBundleExecutable") == "F1Console", "app executable")
@@ -199,10 +202,10 @@ with zipfile.ZipFile(pkg) as archive:
           "USB confirmation must distinguish cancel from unknown response")
     check("readNumber('F1ConsoleColdStart')!==1" in native,
           "cold command must revalidate the exact numeric eligibility token")
-    check(source_app_meta.get("CFBundleVersion") == source_app_meta.get("CFBundleShortVersionString") == "1.3.4",
-          "expected F1Console 1.3.4 source bundle")
-    check("F1Profile 0.9.11" in web_app and "RVER=19/ZREC" in web_app,
-          "app compatibility hint must match the packaged kext 0.9.11 and AML RVER 19/ZREC")
+    check(source_app_meta.get("CFBundleVersion") == source_app_meta.get("CFBundleShortVersionString") == "1.3.11",
+          "expected F1Console 1.3.11 source bundle")
+    check("F1Profile 0.9.18" in web_app and "RVER=24/WRDY" in web_app,
+          "app compatibility hint must match the packaged kext 0.9.18 and AML RVER 24/WRDY")
     check(b"F1ConsoleColdStart" in binary, "driver missing typed cold-start eligibility property")
     status_helper = files.get("EFI/OC/Tools/Check-Console-Status.command", b"").decode("utf-8")
     check(all(token in status_helper for token in ("F1ConsoleColdStart 未发布；缺失不等价于 0。",
