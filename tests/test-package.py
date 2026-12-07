@@ -23,16 +23,15 @@ def write_executable(path, source):
 
 def expected_sources(root):
     app = root / "app" / "F1Console.app"
-    sources = {"README.md": root / "README.md"}
-    sources.update({
+    sources = {
         f"EFI/OC/ACPI/{name}": root / "build" / name
         for name in ("SSDT-F1-PROFILE.aml", "SSDT-F1-PWRB.aml")
-    })
+    }
     for relative in ("Contents/Info.plist", "Contents/MacOS/F1Profile"):
         sources[f"EFI/OC/Kexts/F1Profile.kext/{relative}"] = root / "build/F1Profile.kext" / relative
     sources.update({
         "app/F1Console.app/" + path.relative_to(app).as_posix(): path
-        for path in app.rglob("*") if path.is_file()
+        for path in app.rglob("*") if path.is_file() and path.suffix.lower() != ".md"
     })
     return sources
 
@@ -147,8 +146,9 @@ def main():
         root.mkdir()
         for directory in ("app", "src", "packaging"):
             shutil.copytree(ROOT / directory, root / directory)
-        for filename in ("build.sh", "Info.plist", "README.md"):
+        for filename in ("build.sh", "Info.plist"):
             shutil.copy2(ROOT / filename, root / filename)
+        (root / RESOURCES / "Notes.MD").write_text("local notes", encoding="utf-8")
 
         if os.name == "nt":
             create_stub_build(root)
@@ -258,11 +258,7 @@ prefix.with_suffix('.aml').write_bytes(data)
                 assert RESOURCES + tool in names
             assert any(name.startswith("app/F1Console.app/") for name in names)
             assert not any(name.startswith("app/F1控制台.app/") for name in names)
-            readme = archive.read("README.md").decode("utf-8")
-            assert all(marker in readme for marker in (
-                "设备诊断", "SSDT-F1-PROFILE.aml", "SSDT-F1-PWRB.aml",
-                "F1Console.app", "F1Profile.kext", "不写硬件",
-            )), "README must describe the full release contents and read-only behavior"
+            assert not any(name.lower().endswith(".md") for name in names)
             for name, source in sources.items():
                 data = archive.read(name)
                 assert hashlib.sha256(data).digest() == hashlib.sha256(source.read_bytes()).digest(), name

@@ -125,16 +125,12 @@ def collect_files(root, build_root, variant):
     for relative in KEXT_FILES:
         add_file(files, kext_root / relative, f"EFI/OC/Kexts/F1Profile.kext/{relative}")
 
-    if not (root / "README.md").is_file():
-        raise SystemExit("missing required document: README.md")
-    add_file(files, root / "README.md", "README.md")
-
     if not app.is_dir():
         raise SystemExit(f"missing app bundle: {app}")
     for source in sorted(app.rglob("*")):
         if source.is_symlink():
             raise SystemExit(f"app bundle contains an unsupported symlink: {source}")
-        if source.is_file():
+        if source.is_file() and source.suffix.lower() != ".md":
             add_file(files, source, "app/F1Console.app/" + source.relative_to(app).as_posix())
     if "app/F1Console.app/Contents/MacOS/F1Console" not in files:
         raise SystemExit("app bundle is missing Contents/MacOS/F1Console")

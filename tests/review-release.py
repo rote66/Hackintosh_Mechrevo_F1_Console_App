@@ -63,7 +63,7 @@ with zipfile.ZipFile(pkg) as archive:
     app = app_bundle + "Contents/"
     driver = kext + "MacOS/F1Profile"
     entry = app + "MacOS/F1Console"
-    expected_sources = {"README.md": root / "README.md"}
+    expected_sources = {}
     for name in ("SSDT-F1-PROFILE.aml", "SSDT-F1-PWRB.aml"):
         expected_sources[acpi + name] = build_root / name
     kext_source = build_root / "F1Profile.kext"
@@ -74,10 +74,11 @@ with zipfile.ZipFile(pkg) as archive:
         "Notifications/Install-Notifications.command", "Notifications/Notify.js",
     }
     for path in app_source.rglob("*"):
-        if path.is_file():
+        if path.is_file() and path.suffix.lower() != ".md":
             expected_sources[app_bundle + path.relative_to(app_source).as_posix()] = path
     expected = set(expected_sources)
     check(set(names) == expected, "ZIP members differ from the full-package allowlist")
+    check(not any(n.lower().endswith(".md") for n in names), "ZIP contains Markdown")
     for name, path in expected_sources.items():
         if name not in files:
             continue
@@ -102,9 +103,7 @@ with zipfile.ZipFile(pkg) as archive:
         check(info.create_system == 3 and info.external_attr >> 16 & stat.S_IXUSR,
               "missing Unix executable mode: " + path)
     for path in files:
-        if path.endswith((".aml", ".plist", ".png", ".icns")) or path in (
-            "README.md", app + "Resources/Notifications/Notify.js"
-        ):
+        if path.endswith((".aml", ".plist", ".png", ".icns")) or path == app + "Resources/Notifications/Notify.js":
             info = archive.getinfo(path)
             check(not (info.external_attr >> 16 & stat.S_IXUSR),
                   "unexpected Unix executable mode: " + path)
@@ -121,11 +120,16 @@ with zipfile.ZipFile(pkg) as archive:
     check(re.findall(rb"\x08RVER\x0a(.)", aml, re.S) == [b"\x1b"] and all(s in aml for s in (b"F1PR", b"ZRDY", b"ZREC", b"WRDY", b"CLIM", b"XFER", b"BTRY")),
           "cold-command AML must advertise exact RVER 27 and both guarded recovery paths")
     check(b"F1OC" in aml and b"OWIT" in aml, "profile AML must contain the independent OEM snapshot and owned-switch witness")
-    targets = ("GLOW", "GMED", "GMNG", "OLOW", "OFFC", "OHIG")
-    reference = (root / "ACCEPTANCE.md").read_text(encoding="utf-8")
-    hashes = re.findall(r"^M[12]T[123] ([A-F0-9]{64})$", reference, re.M)
-    check(len(hashes) == 6, "missing reviewed hashes")
-    for key, wanted in zip(targets, hashes):
+    # Reference hashes of the six 50-byte images encoded from the OEM tables, not the AML.
+    oem_hashes = {
+        "GLOW": "AA83CD1AA32A678698955394F4D3B8F1B5EEBCDC790578366E954A2F15DBC4AC",
+        "GMED": "EFAB6C8538A58EA629170DC3385E1865C8D552B50174D83D1E25E8AE58C7E1BF",
+        "GMNG": "1B17001D126E9875CF0937654766161719DF0992FC6D0D7964E945947A34A75B",
+        "OLOW": "C360A3630AE0264B1607713316EC99413BD14C41DC62933533BB2E2FCF24267E",
+        "OFFC": "8286F3BE6BE63A9FD8F6F2A90E337E29745F84A998197CA5B9F09A96B8EBEF90",
+        "OHIG": "EA42D4BD5E08C34C30DABF8AE0B477E2D30064A19C5AEFF31A11B980283780A1",
+    }
+    for key, wanted in oem_hashes.items():
         # Each is a named BufferOp; its initializer follows the BytePrefix length.
         m = re.search(rb"\x08" + key.encode() + rb"\x11.{1,4}?\x0a\x32(.{50})", aml, re.S)
         check(m and hashlib.sha256(m[1]).hexdigest().upper() == wanted, "AML OEM image: " + key)
@@ -240,11 +244,6 @@ with zipfile.ZipFile(pkg) as archive:
           and "9f33f85c-13ca-4fd1-9c4a-96217722c593:UniWillVariable" not in native
           and "function firmwareFamily(){const value=integerValue(props.F1ConsoleFirmwarePowerMode)" in native,
           "firmware family display must use the typed driver property")
-    readme = files.get("README.md", b"").decode("utf-8")
-    check(all(token in readme for token in (
-        "设备诊断", "SSDT-F1-PROFILE.aml", "SSDT-F1-PWRB.aml",
-        "F1Console.app", "F1Profile.kext", "不写硬件",
-    )), "README must describe the full release contents and read-only behavior")
     if os.name != "nt" and shutil.which("bash") and set(files) == expected:
         with tempfile.TemporaryDirectory(prefix="f1 release ") as temp_dir:
             extracted = Path(temp_dir) / "unpacked release"
