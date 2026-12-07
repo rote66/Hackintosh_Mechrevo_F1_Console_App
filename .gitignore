@@ -2,6 +2,5 @@
 /archive/
 /dist/local-original/
 /build-rescue-f12/
-*.md
 __pycache__/
 .DS_Store
