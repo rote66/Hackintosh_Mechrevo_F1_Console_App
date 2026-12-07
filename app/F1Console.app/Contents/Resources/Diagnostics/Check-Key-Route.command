@@ -1,5 +1,5 @@
 #!/bin/bash
-# Read-only ACPI key-route report.
+# Read-only ACPI key-route report for the console's diagnostics page.
 set -u
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 
@@ -21,6 +21,9 @@ PROFILE_0913=16ee6ce12501ecd546fefe11e597380252ce00d82f8baaffc87461fd9154c0fe
 PROFILE_0915=6fdb9266e271ac01e974e460bcd99d5cd91d80c399ebdcd7bb074e3f232097b5
 PROFILE_0916=4c4c50e784c733ce8606e3f4b20904fc5ce18c06e9e99de5a80b3b2a23896d82
 PROFILE_0917=0a34158e9e6889c634fb5b60e82129619d0cf3d396e7811234124b4b5b4d245f
+PROFILE_0924=2f45ffad25395f369600d29ff8eb117826e8d9a7b8d6aa10360f97e0a1a5695b
+PROFILE_0925=3a5080f15c6d73e252414f3fa379bd785cf5d00018a91f8e12402bde5e9fd15d
+PROFILE_0926=b486f25b04f2f18d9e62f6e9cf5976fe25e44b1b6a1040ee741259fa583758a1
 F12_MACRO=ffff027b00ff00410158
 F12_MAP=653037623d65306665
 RKAE=524b4145
@@ -135,7 +138,10 @@ if [[ $profile_count -eq 1 ]]; then
         "$PROFILE_0913") profile_kind='已知 0.9.13（RVER 21/原厂功耗对）';;
         "$PROFILE_0915") profile_kind='已知 0.9.15（RVER 22/切档中切换供电）';;
         "$PROFILE_0916") profile_kind='已知 0.9.16（RVER 23/强冷热键回读）';;
-        "$PROFILE_0917") profile_kind='已知 0.9.17/0.9.18 共用表（RVER 24）';;
+        "$PROFILE_0917") profile_kind='已知 0.9.17 至 0.9.23 共用表（RVER 24）';;
+        "$PROFILE_0924") profile_kind='已知 0.9.24（RVER 25/OWIT）';;
+        "$PROFILE_0925") profile_kind='已知 0.9.25（RVER 26/OSET）';;
+        "$PROFILE_0926") profile_kind='已知 0.9.26 至 0.9.27 共用表（RVER 27/CBEG）';;
         *) profile_kind='未知 SHA-256';;
     esac
     echo "F5Prof SSDT：唯一有效表；${profile_kind}；SHA-256=${profile_hash}"

@@ -2,13 +2,14 @@
 set -eu
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
-source "$root/Tools/Check-Console-Status.command"
+diag="$root/app/F1Console.app/Contents/Resources/Diagnostics"
+source "$diag/Check-Console-Status.command"
 
 shell_files=(
     "$root/build.sh"
-    "$root/Tools/Check-Console-Status.command"
-    "$root/Tools/Check-Key-Route.command"
-    "$root/Tools/Install-Notifications.command"
+    "$diag/Check-Console-Status.command"
+    "$diag/Check-Key-Route.command"
+    "$root/app/F1Console.app/Contents/Resources/Notifications/Install-Notifications.command"
     "$root/app/F1Console.app/Contents/MacOS/F1Console"
     "$root/app/F1Console.app/Contents/Resources/osd-marker.sh"
 )
@@ -31,7 +32,7 @@ mock_kext_snapshot=$(printf '%s\n' \
 loaded_kext_summary=$(console_loaded_kext_diagnostics)
 for expected in \
     '来源=kmutil  bundle=local.mechrevo.F1Profile  version=0.9.6  UUID=0123456789ABCDEF0123456789ABCDEF' \
-    '本包预期 kext=0.9.18；本次实际加载版本=0.9.6。'; do
+    '本包预期 kext=0.9.27；本次实际加载版本=0.9.6。'; do
     [[ $loaded_kext_summary == *"$expected"* ]] || { echo "missing loaded kext evidence: $expected" >&2; exit 1; }
 done
 
@@ -157,7 +158,7 @@ run_full_utf8_report() {
                 "  \"F1ConsoleOEMGpuFanRpm\" = 9998"
         }
         main
-    ' _ "$root/Tools/Check-Console-Status.command") || return 1
+    ' _ "$diag/Check-Console-Status.command") || return 1
     local last_line=${output##*$'\n'}
     last_line=${last_line%$'\n'}
     [[ $output == *'只读驱动与 OSD 状态；没有按键、等待或写入。'* \

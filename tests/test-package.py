@@ -13,12 +13,7 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-TOOLS = (
-    "Check-Key-Route.command",
-    "Check-Console-Status.command",
-    "Install-Notifications.command",
-    "Notify.js",
-)
+RESOURCES = "app/F1Console.app/Contents/Resources/"
 
 
 def write_executable(path, source):
@@ -35,7 +30,6 @@ def expected_sources(root):
     })
     for relative in ("Contents/Info.plist", "Contents/MacOS/F1Profile"):
         sources[f"EFI/OC/Kexts/F1Profile.kext/{relative}"] = root / "build/F1Profile.kext" / relative
-    sources.update({f"EFI/OC/Tools/{name}": root / "Tools" / name for name in TOOLS})
     sources.update({
         "app/F1Console.app/" + path.relative_to(app).as_posix(): path
         for path in app.rglob("*") if path.is_file()
@@ -44,14 +38,15 @@ def expected_sources(root):
 
 
 def check_status_sibling(archive, names, bash):
-    status_name = "EFI/OC/Tools/Check-Console-Status.command"
-    install_name = "EFI/OC/Tools/Install-Notifications.command"
+    status_name = RESOURCES + "Diagnostics/Check-Console-Status.command"
+    install_name = RESOURCES + "Notifications/Install-Notifications.command"
     with tempfile.TemporaryDirectory(prefix="f1 extracted release ") as temp_dir:
         unpacked = Path(temp_dir) / "unzipped package"
-        tools_dir = unpacked / "EFI/OC/Tools"
+        tools_dir = (unpacked / status_name).parent
         tools_dir.mkdir(parents=True)
         (tools_dir / "Check-Console-Status.command").write_bytes(archive.read(status_name))
-        stub = tools_dir / "Install-Notifications.command"
+        stub = unpacked / install_name
+        stub.parent.mkdir()
         log = Path(temp_dir) / "stub invocation.txt"
         if os.name == "nt":
             log_invocation = 'printf \'%s\\n\' "$(cygpath -aw "$0")" "$*" "$(cygpath -aw "$PWD")" > "$INVOCATION_LOG"'
@@ -77,7 +72,7 @@ def check_status_sibling(archive, names, bash):
             )
         assert result.returncode == 0, result.stderr
         invoked, args, cwd = log.read_text(encoding="utf-8").splitlines()
-        assert Path(invoked) == stub
+        assert Path(invoked).resolve() == stub.resolve()
         assert args == "--status"
         assert Path(cwd) == Path(temp_dir)
         assert install_name in names
@@ -115,7 +110,7 @@ def make_aml(table_id, body):
 
 
 def check_invalid_rebuild_does_not_overwrite(root, archive_path):
-    tool = root / "Tools/Notify.js"
+    tool = root / "app/F1Console.app/Contents/Resources/Notifications/Notify.js"
     missing_tool = tool.with_suffix(".js.missing")
     original = archive_path.read_bytes()
     tool.rename(missing_tool)
@@ -150,7 +145,7 @@ def main():
         workspace = Path(temp_dir)
         root = workspace / "F1 Console checkout"
         root.mkdir()
-        for directory in ("app", "Tools", "src", "packaging"):
+        for directory in ("app", "src", "packaging"):
             shutil.copytree(ROOT / directory, root / directory)
         for filename in ("build.sh", "Info.plist", "README.md"):
             shutil.copy2(ROOT / filename, root / filename)
@@ -257,11 +252,15 @@ prefix.with_suffix('.aml').write_bytes(data)
             assert names == sorted(sources), "ZIP must contain exactly the full release allowlist"
             assert archive.testzip() is None
             assert not any("noEFI" in name for name in names)
+            assert not any(name.startswith("EFI/OC/Tools/") for name in names)
+            for tool in ("Diagnostics/Check-Key-Route.command", "Diagnostics/Check-Console-Status.command",
+                         "Notifications/Install-Notifications.command", "Notifications/Notify.js"):
+                assert RESOURCES + tool in names
             assert any(name.startswith("app/F1Console.app/") for name in names)
             assert not any(name.startswith("app/F1控制台.app/") for name in names)
             readme = archive.read("README.md").decode("utf-8")
             assert all(marker in readme for marker in (
-                "EFI/OC/Tools", "SSDT-F1-PROFILE.aml", "SSDT-F1-PWRB.aml",
+                "设备诊断", "SSDT-F1-PROFILE.aml", "SSDT-F1-PWRB.aml",
                 "F1Console.app", "F1Profile.kext", "不写硬件",
             )), "README must describe the full release contents and read-only behavior"
             for name, source in sources.items():

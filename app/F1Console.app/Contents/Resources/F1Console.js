@@ -10,8 +10,7 @@ const UI_NAME='F1控制台';
 // Keep one shared application instance for activation, delegation, and run-loop startup.
 const NSApp=NS.NSApplication.sharedApplication;
 const ABI=1;
-const ADMIN_SESSION_TTL_MS=4*60*1000;
-let adminSession={state:'pending',expiresAt:0},usbS5PrepareConfirmation=false,usbS5PrepareOnConfirmation=false;
+let adminSession={state:'pending'},usbS5PrepareConfirmation=false,usbS5PrepareOnConfirmation=false;
 const RULES={performance:[0,2],zen_db:[20,40],boost:[0,1],usb_s5:[0,1],usb_s5_prepare:[1,1],usb_s5_prepare_on:[1,1],typec_port:[1,2],touchpad_hotkey:[0,1],ac_auto_power:[0,1],display_effect:[0,7],display_enhance:[0,1],keyboard_backlight:[0,2],keyboard_power:[0,1],backlight_idle:[0,3600],battery_health:[0,2],osd_suppress:[0,1]};
 const REMEMBERED_PROFILE_VALUES={performance:[0,1,2],zen_db:[20,30,40]};
 const REMEMBERED_PROFILE_KEYS={performance:'F1ConsoleRememberedPerformance',zen_db:'F1ConsoleRememberedZenDb'};
@@ -79,17 +78,63 @@ function s(v){return NS.NSString.stringWithString(String(v));}
 function shellQuote(v){return "'"+String(v).replace(/'/g,"'\\''")+"'";}
 function setStatus(v,kind){statusText=String(v);statusKind=kind||'info';if(statusLabel)statusLabel.stringValue=statusText;}
 function getStatus(){return {text:statusText,kind:statusKind};}
-function adminSessionState(){if(adminSession.state==='authorized'&&Date.now()>=adminSession.expiresAt){adminSession={state:'expired',expiresAt:0};setStatus('管理员授权已过期；点击“重新授权”以恢复硬件设置','error');enabled();renderConsole();}return adminSession.state;}
-function adminSessionReason(){const state=adminSessionState();return state==='expired'?'管理员授权已过期；点击“重新授权”以恢复硬件设置':state==='denied'?'管理员授权未授予；本次硬件设置仅可查看':'管理员授权尚未准备；本次硬件设置仅可查看';}
-function authorizeAtStartup(){try{APP.doShellScript('/usr/bin/true',{administratorPrivileges:true,alteringLineEndings:false});adminSession={state:'authorized',expiresAt:Date.now()+ADMIN_SESSION_TTL_MS};setStatus('管理员授权已准备，短时有效','success');}catch(error){adminSession={state:'denied',expiresAt:0};const message=String(error&&error.message||error);setStatus(/cancel|取消/i.test(message)?'管理员授权已取消；本次硬件设置仅可查看':'管理员授权不可用；本次硬件设置仅可查看','error');}enabled();renderConsole();}
+function adminSessionState(){return adminSession.state;}
+function adminSessionReason(){return adminSession.state==='denied'?'管理员授权未授予；本次硬件设置仅可查看':'管理员授权尚未准备；本次硬件设置仅可查看';}
+// Also used by the fixed startup grant script. No hardware command is sent there.
+function withF1Service(action){
+ const iterator=Ref();let it=0,service=0,extra=0;
+ try {
+  const kr=$.IOServiceGetMatchingServices(0,$.IOServiceMatching('F1Profile'),iterator);
+  if(kr!==0)return 'preflight:iokit:'+kr;
+  it=iterator[0];if(!it||!(service=$.IOIteratorNext(it)))return 'preflight:disconnected';
+  if((extra=$.IOIteratorNext(it)))return 'preflight:ambiguous';
+  function read(key){const object=$.IORegistryEntryCreateCFProperty(service,$.NSString.stringWithString(key),$.kCFAllocatorDefault,0);return object===null||object===undefined||(typeof object.isNil==='function'&&object.isNil())?null:ObjC.unwrap(object);}
+  function send(fields){
+   const request=$.NSMutableDictionary.dictionaryWithCapacity(Object.keys(fields).length);
+   for(const key of Object.keys(fields)){
+    const value=fields[key];
+    request.setObjectForKey(typeof value==='string'?$.NSString.stringWithString(value):$.NSNumber.numberWithUnsignedLongLong(value),$.NSString.stringWithString(key));
+   }
+   return $.IORegistryEntrySetCFProperties(service,request);
+  }
+  return action(read,send,service);
+ }finally{if(extra)$.IOObjectRelease(extra);if(service)$.IOObjectRelease(service);if(it)$.IOObjectRelease(it);}
+}
+function closeAppGrant(){try{withF1Service((_,send)=>send({F1ConsoleSession:'close'}));}catch(_){}}
+function authorizeAtStartup(){
+ try{
+  const ticket=withF1Service((read,send)=>{
+   if(send({F1ConsoleSession:'prepare'})!==0)return null;
+   const t=read('F1ConsolePendingTicket');
+   return typeof t==='string'&&/^[0-9a-f]{1,16}-[0-9a-f]{1,8}$/.test(t)&&send({F1ConsoleSession:'check',F1ConsoleTicket:t})===0?t:null;
+  });
+  if(typeof ticket!=='string'||!/^[0-9a-f]{1,16}-[0-9a-f]{1,8}$/.test(ticket))throw Error('session unavailable');
+  const grant="ObjC.import('Foundation');ObjC.import('IOKit');("+withF1Service.toString()+")((_,send)=>send({F1ConsoleSession:'grant',F1ConsoleTicket:"+JSON.stringify(ticket)+"}))";
+  if(String(APP.doShellScript('/usr/bin/osascript -l JavaScript -e '+shellQuote(grant),{administratorPrivileges:true,alteringLineEndings:false})).trim()!=='0')throw Error('grant refused');
+  adminSession={state:'authorized'};setStatus('已授权，本次运行期间有效','success');
+ }catch(error){closeAppGrant();adminSession={state:'denied'};setStatus(/cancel|取消/i.test(String(error))?'管理员授权已取消；本次硬件设置仅可查看':'未取得驱动会话授权；请确认加载了配套的 F1Profile，本次仅可查看','error');}
+ enabled();renderConsole();
+}
 function adminSessionAvailable(){return adminSessionState()==='authorized';}
-function reauthorizeExplicitly(){const state=adminSessionState();if(state!=='denied'&&state!=='expired')return false;adminSession={state:'pending',expiresAt:0};authorizeAtStartup();return adminSession.state==='authorized';}
+function reauthorizeExplicitly(){if(adminSession.state!=='denied')return false;adminSession={state:'pending'};authorizeAtStartup();return adminSessionAvailable();}
 function readTextRegistryRows(){try{const dump=APP.doShellScript('/usr/sbin/ioreg -r -c F1Profile -l -d 1 -w 0',{alteringLineEndings:false}),lines=String(dump||'').split(/[\r\n]+/),headers=[];lines.forEach((line,index)=>{const m=/^\s*\+-o\s+(\S+)\s+<class\s+([^,>]+),/.exec(line);if(m)headers.push({index,name:m[1],className:m[2]});});if(!String(dump||'').trim())return {ok:true,rows:[]};const matches=headers.filter(h=>h.className==='F1Profile');if(matches.length===0)return {ok:false};if(matches.length>1)return {ok:true,rows:matches.map(()=>({IOClass:'F1Profile'}))};const root=matches[0];if(root.name!=='F1Profile')return {ok:false};const nextHeader=headers.find(h=>h.index>root.index),end=nextHeader?nextHeader.index:lines.length,row={IOClass:'F1Profile'},allowed=new Set(DRIVER_REGISTRY_PROPERTIES);for(let i=root.index+1;i<end;i++){const line=lines[i],m=/^\s*"(F1[A-Za-z0-9]+)"\s*=\s*(?:"((?:[^"\\]|\\["\\])*)"|(-?\d+))\s*$/.exec(line);if(!m||!allowed.has(m[1]))continue;if(Object.prototype.hasOwnProperty.call(row,m[1]))return {ok:false};row[m[1]]=m[2]!==undefined?m[2].replace(/\\(["\\])/g,'$1'):Number(m[3]);if(typeof row[m[1]]==='number'&&!Number.isSafeInteger(row[m[1]]))return {ok:false};}return {ok:true,rows:[row]};}catch(_){return {ok:false};}}
 function readRegistryRows(){let xml='';try{xml=APP.doShellScript('/usr/sbin/ioreg -a -r -c F1Profile -l -d 1',{alteringLineEndings:false});}catch(_){return readTextRegistryRows();}if(!String(xml||'').trim())return readTextRegistryRows();try{const data=s(xml).dataUsingEncoding(NS.NSUTF8StringEncoding),format=Ref(),error=Ref(),plist=NS.NSPropertyListSerialization.propertyListWithDataOptionsFormatError(data,0,format,error);if(!plist)return readTextRegistryRows();const rows=ObjC.deepUnwrap?ObjC.deepUnwrap(plist):deep(plist);return Array.isArray(rows)?{ok:true,rows}:readTextRegistryRows();}catch(_){return readTextRegistryRows();}}
 function registryClass(row){const a=row.IOClass,b=row.IOObjectClass;if(a!==undefined&&b!==undefined&&a!==b)return null;return a===undefined?b:a;}
 function readProps(){
  props={};
- let result=readRegistryRows();
+ let result;
+ try{
+  const live=withF1Service((_,__,service)=>{
+   const out=Ref();
+   if(NS.IORegistryEntryCreateCFProperties(service,out,NS.kCFAllocatorDefault,0)!==0||!out[0])return null;
+   const row=ObjC.deepUnwrap(out[0]);
+   return row&&typeof row==='object'&&!Array.isArray(row)&&registryClass(row)==='F1Profile'?{ok:true,rows:[row]}:null;
+  });
+  if(live==='preflight:disconnected'){registryState='disconnected';return props;}
+  if(live==='preflight:ambiguous'){registryState='ambiguous';return props;}
+  if(live&&live.ok)result=live;
+ }catch(_){}
+ if(!result)result=readRegistryRows();
  if(!result.ok||!Array.isArray(result.rows)){registryState='unreadable';return props;}
  if(result.rows.length===0){registryState='disconnected';return props;}
  if(result.rows.length!==1){registryState='ambiguous';return props;}
@@ -126,6 +171,7 @@ function rememberProfile(command,value){
 }
 const PROP={performance:'F1ConsolePerformance',zen:'F1ConsoleZenDb',boost:'F1ConsoleBoost',usb:'F1ConsoleUsbS5',typec:'F1ConsoleTypeCPort',health:'F1ConsoleBatteryHealth',backlight:'F1ConsoleKeyboardBacklight',keyboardPower:'F1ConsoleKeyboardPower',ac:'F1ConsoleAcAutoPower',idle:'F1ConsoleBacklightIdle',touchpad:'F1ConsoleTouchpadHotkey'};
 const DRIVER_REGISTRY_PROPERTIES=['F1ConsoleVersion','F1Capabilities','F1State','F1ConsoleProfileEntry','F1ConsoleColdStart','F1ConsoleFanProtectionRecovery','F1ConsolePresetStatus','F1ConsolePresetTarget','F1ConsolePresetRequest','F1ConsoleFirmwarePowerMode','F1ConsoleFirmwarePowerModeReadStatus','F1ConsoleFirmwareReaderVersion','F1ConsoleTelemetryStatus','F1ConsoleRuntimeModeSelector','F1ConsoleRuntimeModeFamily','F1InitialA','F1InitialB','F1InitialRKBC','F1ConsoleOEMSampleStatus','F1ConsoleOEMSnapshotRaw','F1ConsoleOEMProfileRaw','F1ConsoleOEMCurveMatch','F1ConsoleOEMFanSelector','F1ConsoleOEMPL1','F1ConsoleOEMPL2','F1ConsoleOEMControlGate','F1ConsoleOEMProtectionControl','F1ConsoleOEMTableControl','F1ConsoleOEMTableEnabled','F1ConsoleOEMFanAlert','F1ConsoleOEMCpuFanDuty','F1ConsoleOEMGpuFanDuty','F1ConsoleOEMCpuFanRpm','F1ConsoleOEMGpuFanRpm','F1ConsoleUsbS5Configured','F1ConsoleUsbS5PrepareReady','F1ConsoleUsbS5PrepareReason','F1ConsoleUsbS5PrepareOnReady','F1ConsoleUsbS5PrepareOnReason','F1ConsoleHardwareCapabilities','F1ConsoleCapabilities',...Object.values(CAPABILITY_PROPERTY),...Object.values(PROP)];
+DRIVER_REGISTRY_PROPERTIES.push('F1ConsolePresetWorkMs','F1ConsolePresetEcMs','F1ConsolePresetEfiMs','F1ConsolePresetEcBreakdown');
 function num(k,d){const n=integerValue(val(PROP[k]||('F1Console.'+k),val('F1'+k,d)));return n===null?d:n;}
 function cap(k){return capabilitySupports(k);}
 function abi(){return registryState==='connected'&&integerValue(val('F1ConsoleVersion',null))===ABI;}
@@ -186,21 +232,35 @@ function exclusionFailure(command,value){
 }
 function parseIokitReturn(value){if(!/^-?\d+$/.test(String(value)))return null;const number=Number(value);return Number.isSafeInteger(number)&&number>=-2147483648&&number<=0xFFFFFFFF?number:null;}
 function iokitHex(value){const number=parseIokitReturn(value);if(number===null)return null;return '0x'+(number>>>0).toString(16).padStart(8,'0');}
-function writerScript(command,value,guardProp,before,otherProp,otherBefore,extraGuardProp,extraBefore){
- const q=JSON.stringify;
- const reader=typeof before==='string'?'readString':'readNumber';
- const prepareGuard=command==='usb_s5_prepare'?"if(readString('F1ConsoleUsbS5PrepareReason')!=='ready'||readString('F1ConsoleHardwareCapabilities')!=='ec:14'||readNumber('F1ConsoleUsbS5')!==null)return 'preflight:prepare-state';":command==='usb_s5_prepare_on'?"if(readString('F1ConsoleUsbS5PrepareOnReason')!=='ready'||readString('F1ConsoleHardwareCapabilities')!=='ec:14'||readNumber('F1ConsoleUsbS5')!==null)return 'preflight:prepare-on-state';":"";
- return "(function(){ObjC.import('IOKit');var iterator=Ref(),it=0,service=0,extra=0;function readNumber(key){var object=$.IORegistryEntryCreateCFProperty(service,$.NSString.stringWithString(key),$.kCFAllocatorDefault,0);if(object===null||object===undefined||(typeof object.isNil==='function'&&object.isNil()))return null;var value=ObjC.unwrap(object);return typeof value==='number'&&Number.isSafeInteger(value)?value:null;}function readString(key){var object=$.IORegistryEntryCreateCFProperty(service,$.NSString.stringWithString(key),$.kCFAllocatorDefault,0);if(object===null||object===undefined||(typeof object.isNil==='function'&&object.isNil()))return null;var value=ObjC.unwrap(object);return typeof value==='string'?value:null;}try{var kr=$.IOServiceGetMatchingServices(0,$.IOServiceMatching('F1Profile'),iterator);if(kr!==0)return 'preflight:iokit:'+kr;it=iterator[0];if(!it)return 'preflight:disconnected';service=$.IOIteratorNext(it);extra=$.IOIteratorNext(it);$.IOObjectRelease(it);it=0;if(!service)return 'preflight:disconnected';if(extra){$.IOObjectRelease(extra);extra=0;return 'preflight:ambiguous';}var version=readNumber('F1ConsoleVersion');if(version!=="+ABI+")return 'preflight:abi';var current="+reader+"("+q(guardProp)+");if(current===null||current!=="+q(before)+")return 'preflight:stale';"+(extraGuardProp?"var extraGuard="+(typeof extraBefore==='string'?'readString':'readNumber')+"("+q(extraGuardProp)+");if(extraGuard===null||extraGuard!=="+q(extraBefore)+")return 'preflight:extra-stale';":"")+(otherProp?"var other=readNumber("+q(otherProp)+");if(other===null||other===4294967295||other!=="+otherBefore+")return 'preflight:other-unknown';if(other===1)return 'preflight:exclusive';":"")+prepareGuard+"var request=$.NSMutableDictionary.dictionaryWithCapacity(2);request.setObjectForKey($.NSString.stringWithString("+q(command)+"),$.NSString.stringWithString('F1ConsoleCommand'));request.setObjectForKey($.NSNumber.numberWithUnsignedLongLong("+value+"),$.NSString.stringWithString('F1ConsoleValue'));var rc=$.IORegistryEntrySetCFProperties(service,request);return 'iokit:'+rc;}catch(error){return 'exception';}finally{if(extra)$.IOObjectRelease(extra);if(service)$.IOObjectRelease(service);if(it)$.IOObjectRelease(it);}})()";
-}
-function profilePresetWriterScript(presetValue,state,requestBefore,coldStartBefore){
- const q=JSON.stringify,states=Array.from(WRITEABLE_PROFILE_STATES);
- if(coldStartBefore===1)states.push('unrecognized-image-or-controls','cold-start-ready');
- const allowedStates=JSON.stringify(states);
- return `(function(){ObjC.import('IOKit');var iterator=Ref(),it=0,service=0,extra=0;function readNumber(key){var object=$.IORegistryEntryCreateCFProperty(service,$.NSString.stringWithString(key),$.kCFAllocatorDefault,0);if(object===null||object===undefined||(typeof object.isNil==='function'&&object.isNil()))return null;var value=ObjC.unwrap(object);return typeof value==='number'&&Number.isSafeInteger(value)?value:null;}function readString(key){var object=$.IORegistryEntryCreateCFProperty(service,$.NSString.stringWithString(key),$.kCFAllocatorDefault,0);if(object===null||object===undefined||(typeof object.isNil==='function'&&object.isNil()))return null;var value=ObjC.unwrap(object);return typeof value==='string'?value:null;}function hasProperty(key){var object=$.IORegistryEntryCreateCFProperty(service,$.NSString.stringWithString(key),$.kCFAllocatorDefault,0);return object!==null&&object!==undefined&&!(typeof object.isNil==='function'&&object.isNil());}try{var kr=$.IOServiceGetMatchingServices(0,$.IOServiceMatching('F1Profile'),iterator);if(kr!==0)return 'preflight:iokit:'+kr;it=iterator[0];if(!it)return 'preflight:disconnected';service=$.IOIteratorNext(it);extra=$.IOIteratorNext(it);$.IOObjectRelease(it);it=0;if(!service)return 'preflight:disconnected';if(extra){$.IOObjectRelease(extra);extra=0;return 'preflight:ambiguous';}if(readNumber('F1ConsoleVersion')!==${ABI})return 'preflight:abi';var current=readString('F1State');if(current!==${q(state)}||${allowedStates}.indexOf(current)<0)return 'preflight:stale';${coldStartBefore===1?"if(readNumber('F1ConsoleColdStart')!==1)return 'preflight:stale';":""}var receiptBefore=readNumber('F1ConsolePresetRequest');if(receiptBefore===null||receiptBefore!==${requestBefore})return 'preflight:receipt-stale';var capabilities=(readString('F1ConsoleHardwareCapabilities')||'')+';'+(readString('F1ConsoleCapabilities')||'');var presetSupported=false;capabilities.split(';').forEach(function(part){var fields=part.split(':');if(fields.length===2&&fields[0].trim()==='preset')presetSupported=fields[1].split(',').map(function(value){return Number(value.trim());}).indexOf(${presetValue})>=0;});if(!presetSupported)return 'preflight:capability';var request=$.NSMutableDictionary.dictionaryWithCapacity(2);request.setObjectForKey($.NSString.stringWithString('preset'),$.NSString.stringWithString('F1ConsoleCommand'));request.setObjectForKey($.NSNumber.numberWithUnsignedLongLong(${presetValue}),$.NSString.stringWithString('F1ConsoleValue'));var rc=$.IORegistryEntrySetCFProperties(service,request);var receipt={rc:rc,requestBefore:receiptBefore,requestAfter:readNumber('F1ConsolePresetRequest'),target:readNumber('F1ConsolePresetTarget'),status:readString('F1ConsolePresetStatus'),state:readString('F1State'),profileEntry:readString('F1ConsoleProfileEntry'),performance:readNumber('F1ConsolePerformance'),performancePresent:hasProperty('F1ConsolePerformance'),zenDb:readNumber('F1ConsoleZenDb'),zenDbPresent:hasProperty('F1ConsoleZenDb'),firmwareMode:readNumber('F1ConsoleFirmwarePowerMode')};return 'preset:'+JSON.stringify(receipt);}catch(error){return 'exception';}finally{if(extra)$.IOObjectRelease(extra);if(service)$.IOObjectRelease(service);if(it)$.IOObjectRelease(it);}})()`;
+function guardedWrite(command,value,guard,before,other,otherBefore,extra,extraBefore,preset){
+ try{return withF1Service((read,send)=>{
+  const readNumber=k=>integerValue(read(k)),readString=k=>{const v=read(k);return typeof v==='string'?v:null;};
+  if(readNumber('F1ConsoleVersion')!==ABI)return 'preflight:abi';
+  if(before===null||read(guard)!==before)return 'preflight:stale';
+  if(extra&&read(extra)!==extraBefore)return 'preflight:extra-stale';
+  if(other){const n=readNumber(other);if(n===null||n===0xffffffff||n!==otherBefore)return 'preflight:other-unknown';if(n===1)return 'preflight:exclusive';}
+  if(command==='usb_s5_prepare'||command==='usb_s5_prepare_on'){
+   const on=command==='usb_s5_prepare_on';
+   if(readString(on?'F1ConsoleUsbS5PrepareOnReason':'F1ConsoleUsbS5PrepareReason')!=='ready'||readString('F1ConsoleHardwareCapabilities')!=='ec:14'||read('F1ConsoleUsbS5')!==null)return on?'preflight:prepare-on-state':'preflight:prepare-state';
+  }
+  if(preset){
+   if(!WRITEABLE_PROFILE_STATES.has(before)&&!(preset.cold===1&&['unrecognized-image-or-controls','cold-start-ready'].includes(before)))return 'preflight:stale';
+   if(preset.cold===1&&readNumber('F1ConsoleColdStart')!==1)return 'preflight:stale';
+   if(readNumber('F1ConsolePresetRequest')!==preset.request)return 'preflight:receipt-stale';
+   const caps=parseCapabilities((readString('F1ConsoleHardwareCapabilities')||'')+';'+(readString('F1ConsoleCapabilities')||''));
+   if(!caps.preset||!caps.preset.includes(value))return 'preflight:capability';
+  }
+  const rc=send({F1ConsoleCommand:command,F1ConsoleValue:value});
+  if((rc>>>0)===0xe00002c1){adminSession={state:'denied'};enabled();renderConsole();return 'preflight:session';}
+  if(!preset)return 'iokit:'+rc;
+  const performance=read('F1ConsolePerformance'),zen=read('F1ConsoleZenDb');
+  return 'preset:'+JSON.stringify({rc,requestBefore:preset.request,requestAfter:readNumber('F1ConsolePresetRequest'),target:readNumber('F1ConsolePresetTarget'),status:readString('F1ConsolePresetStatus'),state:readString('F1State'),profileEntry:readString('F1ConsoleProfileEntry'),performance:integerValue(performance),performancePresent:performance!==null,zenDb:integerValue(zen),zenDbPresent:zen!==null,firmwareMode:readNumber('F1ConsoleFirmwarePowerMode')});
+ });}catch(_){return 'exception';}
 }
 function writerFailure(result,command){
  const parts=String(result||'').trim().split(':'),kind=parts[0],code=parts.slice(1).join(':');
  if(kind==='preflight'){
+  if(code==='session')return '本次驱动会话已撤销；硬件设置仅可查看';
   if(code==='disconnected')return '授权后未找到 F1Profile 驱动；未写入';
   if(code==='ambiguous')return '授权后检测到多个 F1Profile 驱动服务；未写入';
   if(code==='abi')return '授权后驱动 ABI 与应用要求不符；未写入';
@@ -239,14 +299,34 @@ function presetReceiptResult(command,value,enumValue,receipt,requestBefore){
  if(!receipt||parseIokitReturn(receipt.rc)!==0)return {ok:false,partial:false,message:'档位请求未成功返回；结果未确认'};
  const requestAfter=integerValue(receipt.requestAfter),target=integerValue(receipt.target),status=receipt.status;
  if(requestAfter!==requestBefore+1||target!==enumValue||!PROFILE_PRESET_READBACKS[enumValue]||!profileReadbackMatches(command,value,enumValue,receipt))return {ok:false,partial:false,message:'目标档位未读回；结果未确认'};
- if(status==='applied')return receipt.firmwareMode===PROFILE_PRESET_READBACKS[enumValue].firmwareMode?{ok:true,partial:false,message:'档位已生效并读回：'+PROFILE_PRESET_READBACKS[enumValue].label+'；BIOS 已同步'}:{ok:false,partial:false,message:'档位已读回，BIOS 目标不一致；整体结果未确认'};
+ if(status==='applied')return receipt.firmwareMode===PROFILE_PRESET_READBACKS[enumValue].firmwareMode?{ok:true,partial:false,message:'档位已下发：'+PROFILE_PRESET_READBACKS[enumValue].label+'；BIOS 已同步'}:{ok:false,partial:false,message:'驱动已返回目标档位，BIOS 目标不一致；整体结果未确认'};
  if(typeof status==='string'&&status.indexOf('ec-applied-efi-')===0){
   const details={'ec-applied-efi-unavailable':'BIOS 未同步（EFI 服务不可用）','ec-applied-efi-schema-invalid':'BIOS 未同步（EFI 变量结构不受支持）','ec-applied-efi-read-failed':'BIOS 同步未确认（PowerMode 读回失败）','ec-applied-efi-write-failed':'BIOS 未同步（PowerMode 写入返回错误）','ec-applied-efi-unverified':'BIOS 同步未确认（PowerMode 目标值未验证）'};
-  if(Object.prototype.hasOwnProperty.call(details,status))return {ok:true,partial:true,message:'部分成功：档位已生效；'+details[status]};
+  if(Object.prototype.hasOwnProperty.call(details,status))return {ok:true,partial:true,message:'部分成功：档位已下发；'+details[status]};
  }
  return {ok:false,partial:false,message:status==='ec-failed'?'档位未通过读回验证；结果未确认':'预设回执状态无效；结果未确认'};
 }
+function appClockMs(){
+ try{const uptime=NS.NSProcessInfo.processInfo.systemUptime;if(typeof uptime==='number'&&Number.isFinite(uptime))return Math.floor(uptime*1000);}catch(_){}
+ return Date.now();
+}
+function presetTiming(started){
+ const total=appClockMs()-started,work=integerValue(props.F1ConsolePresetWorkMs),ec=integerValue(props.F1ConsolePresetEcMs),efi=integerValue(props.F1ConsolePresetEfiMs);
+ const parts=[];
+ if(total>=0)parts.push('应用处理 '+total+' ms');
+ if(work!==null&&work>=0){
+  if(ec!==null&&efi!==null&&ec>=0&&efi>=0&&ec+efi===work){
+   parts.push('其中 EC '+ec+' ms，EFI '+efi+' ms');
+   const m=/^CTXT:(\d+)\/(\d+) MARK:(\d+)\/(\d+) CCTX:(\d+)\/(\d+) SCAS:(\d+)\/(\d+)(?: OWIT:(\d+)\/(\d+))?(?: OSET:(\d+)\/(\d+))?(?: CBEG:(\d+)\/(\d+))?$/.exec(props.F1ConsolePresetEcBreakdown||'');
+   if(m){const times=[2,4,6,8,10,12,14].map(i=>Number(m[i]||0)),rest=ec-times.reduce((a,b)=>a+b,0);
+    if(Number.isSafeInteger(rest)&&rest>=0)parts.push('现场 '+times[0]+'，标记 '+times[1]+'，逐步读表 '+times[2]+'，写入核对 '+times[3]+(m[9]?'，选档核对 '+times[4]:'')+(Number(m[11])?'，原厂顺序写入 '+times[5]:'')+(Number(m[13])?'，首次接管 '+times[6]:'')+'，其他 '+rest+' ms');}
+  }
+  else parts.push('驱动 '+work+' ms');
+ }
+ return parts.length?'（'+parts.join('；')+'）':'';
+}
 function write(command,value){
+ const started=appClockMs();
  if(!Object.prototype.hasOwnProperty.call(RULES,command)||LOCAL_COMMANDS[command]){setStatus('请求的驱动命令不受支持；未发送写入','error');return false;}
  if(command==='usb_s5_prepare')return writeUsbS5Prepare(value);
  if(command==='usb_s5_prepare_on')return writeUsbS5PrepareOn(value);
@@ -269,8 +349,7 @@ function write(command,value){
   if(!atomicPresetSupports(command,value)){setStatus('驱动不支持此档位；未发送写入','error');return false;}
   const state=props.F1State,requestBefore=integerValue(props.F1ConsolePresetRequest),coldStartBefore=integerValue(props.F1ConsoleColdStart);
   if(requestBefore===null){setStatus('档位回执不可读；未发送写入','error');return false;}
-  const resultText=(()=>{try{return String(APP.doShellScript('/usr/bin/osascript -l JavaScript -e '+shellQuote(profilePresetWriterScript(enumValue,state,requestBefore,coldStartBefore)),{administratorPrivileges:true})||'').trim();}catch(error){const message=String(error&&error.message||error),canceled=/cancel|取消/i.test(message),authorizationFailure=/authorization|administrator privileges|not authorized|permission denied|authentication|授权失败/i.test(message);if(canceled||authorizationFailure){adminSession={state:'denied',expiresAt:0};setStatus(canceled?'管理员授权已取消；本次硬件设置仅可查看':'管理员授权失败；本次硬件设置仅可查看','error');enabled();renderConsole();}else setStatus('特权预设请求调用失败；状态未确认','error');return null;}})();
-  if(resultText===null)return false;
+  const resultText=guardedWrite('preset',enumValue,'F1State',state,null,null,null,null,{request:requestBefore,cold:coldStartBefore});
   const failure=resultText.startsWith('preset:')?null:writerFailure(resultText,command);if(failure){setStatus(failure,'error');return false;}
   const receipt=presetReceiptFromResult(resultText),outcome=presetReceiptResult(command,value,enumValue,receipt,requestBefore);
   readProps();
@@ -278,24 +357,21 @@ function write(command,value){
   if(!outcome.ok||finalRequest!==requestBefore+1||finalRequest!==integerValue(receipt&&receipt.requestAfter)||finalTarget!==enumValue||finalStatus!==receipt.status||finalStatus==='pending'||finalValue!==value||finalOppositePresent||!['preset','armed-preset'].includes(profileModeState())||(finalStatus==='applied'&&(finalFirmwareMode!==expectedFirmwareMode||integerValue(receipt&&receipt.firmwareMode)!==expectedFirmwareMode))){
    setStatus(outcome.ok?'档位读回不一致；结果未确认':outcome.message,'error');return false;
   }
-  if(!rememberProfile(command,value)){setStatus(outcome.message+'；上次选择保存失败','error');return true;}
-  setStatus(outcome.message,outcome.partial?'info':'success');return true;
+  if(rememberedProfileValue(command)!==value&&!rememberProfile(command,value)){setStatus(outcome.message+'；上次选择保存失败','error');return true;}
+  setStatus(outcome.message+presetTiming(started),outcome.partial?'info':'success');return true;
  }
  const prop=PROP[readbackKey(command)]||CAPABILITY_PROPERTY[command]||('F1Console.'+command),guardProp=profile||boost?'F1State':prop,before=profile||boost?props.F1State:integerValue(props[guardProp]),coldStartBefore=integerValue(props.F1ConsoleColdStart);
  const otherProp=value===1&&command==='usb_s5'?PROP.ac:value===1&&command==='ac_auto_power'?PROP.usb:null;
  const otherBefore=otherProp?integerValue(props[otherProp]):null;
- const src=writerScript(command,value,guardProp,before,otherProp,otherBefore,coldStartBefore===1?'F1ConsoleColdStart':null,coldStartBefore===1?1:null);
- let result='';
- try{result=String(APP.doShellScript('/usr/bin/osascript -l JavaScript -e '+shellQuote(src),{administratorPrivileges:true})||'').trim();}
- catch(error){const message=String(error&&error.message||error),canceled=/cancel|取消/i.test(message),authorizationFailure=/authorization|administrator privileges|not authorized|permission denied|authentication|授权失败/i.test(message);if(canceled||authorizationFailure){adminSession={state:'denied',expiresAt:0};setStatus(canceled?'管理员授权已取消；本次硬件设置仅可查看':'管理员授权失败；本次硬件设置仅可查看','error');enabled();renderConsole();}else setStatus('特权驱动写入调用失败；状态未确认','error');return false;}
+ const result=guardedWrite(command,value,guardProp,before,otherProp,otherBefore,coldStartBefore===1?'F1ConsoleColdStart':null,coldStartBefore===1?1:null);
  const failure=writerFailure(result,command);
  if(failure){setStatus(failure,'error');return false;}
  readProps();
  const got=integerValue(val(prop,null));
  if(profile&&(got!==value||!profileWritable())){setStatus('档位读回或驱动状态未确认；BIOS 同步未确认','error');return false;}
  if(got!==value){const message=command==='ac_auto_power'?'接电自动开机写入后没有读到目标 EFI 状态；执行结果未确认':command==='usb_s5'?'USB S5 写入后没有读到目标 EC 状态；执行结果未确认':'驱动写入 '+command+' 后没有读到目标状态；执行结果未确认';setStatus(message,'error');return false;}
- if(profile&&!rememberProfile(command,value)){setStatus('档位已生效并读回：'+PROFILE_PRESET_READBACKS[profilePresetEnum(command,value)].label+'；BIOS 未同步；上次选择保存失败','error');return true;}
- setStatus(profile?'档位已生效并读回：'+PROFILE_PRESET_READBACKS[profilePresetEnum(command,value)].label+'；BIOS 未同步':'已应用并读回：'+command,profile?'warning':'success');
+ if(profile&&!rememberProfile(command,value)){setStatus('档位已下发：'+PROFILE_PRESET_READBACKS[profilePresetEnum(command,value)].label+'；BIOS 未同步；上次选择保存失败','error');return true;}
+ setStatus(profile?'档位已下发：'+PROFILE_PRESET_READBACKS[profilePresetEnum(command,value)].label+'；BIOS 未同步':'已应用并读回：'+command,profile?'warning':'success');
  return true;
 }
 function usbS5PrepareGuardReason(){
@@ -318,10 +394,7 @@ function writeUsbS5Prepare(value){
  readProps();
  const reason=usbS5PrepareGuardReason();
  if(reason){setStatus(reason+' 未执行初始化。','error');return false;}
- const script=writerScript('usb_s5_prepare',1,'F1ConsoleUsbS5PrepareReady',1,PROP.ac,0,'F1ConsoleUsbS5Configured',0);
- let result='';
- try{result=String(APP.doShellScript('/usr/bin/osascript -l JavaScript -e '+shellQuote(script),{administratorPrivileges:true})||'').trim();}
- catch(error){const message=String(error&&error.message||error),canceled=/cancel|取消/i.test(message),authorizationFailure=/authorization|administrator privileges|not authorized|permission denied|authentication|授权失败/i.test(message);if(canceled||authorizationFailure){adminSession={state:'denied',expiresAt:0};setStatus(canceled?'管理员授权已取消；未初始化 USB 控制接口':'管理员授权失败；未初始化 USB 控制接口','error');enabled();renderConsole();}else setStatus('USB 控制接口初始化调用失败；状态未确认','error');return false;}
+ const result=guardedWrite('usb_s5_prepare',1,'F1ConsoleUsbS5PrepareReady',1,PROP.ac,0,'F1ConsoleUsbS5Configured',0);
  const failure=writerFailure(result,'usb_s5_prepare');
  if(failure){setStatus(failure,'error');return false;}
  readProps();
@@ -349,10 +422,7 @@ function writeUsbS5PrepareOn(value){
  readProps();
  const reason=usbS5PrepareOnGuardReason();
  if(reason){setStatus(reason+' 未执行初始化。','error');return false;}
- const script=writerScript('usb_s5_prepare_on',1,'F1ConsoleUsbS5PrepareOnReady',1,PROP.ac,0,'F1ConsoleUsbS5Configured',1);
- let result='';
- try{result=String(APP.doShellScript('/usr/bin/osascript -l JavaScript -e '+shellQuote(script),{administratorPrivileges:true})||'').trim();}
- catch(error){const message=String(error&&error.message||error),canceled=/cancel|取消/i.test(message),authorizationFailure=/authorization|administrator privileges|not authorized|permission denied|authentication|授权失败/i.test(message);if(canceled||authorizationFailure){adminSession={state:'denied',expiresAt:0};setStatus(canceled?'管理员授权已取消；未初始化 USB 控制接口':'管理员授权失败；未初始化 USB 控制接口','error');enabled();renderConsole();}else setStatus('USB 开启配置初始化调用失败；状态未确认','error');return false;}
+ const result=guardedWrite('usb_s5_prepare_on',1,'F1ConsoleUsbS5PrepareOnReady',1,PROP.ac,0,'F1ConsoleUsbS5Configured',1);
  const failure=writerFailure(result,'usb_s5_prepare_on');
  if(failure){setStatus(failure,'error');return false;}
  readProps();
@@ -429,7 +499,7 @@ function slider(v,key,title,y,min,max,command,capability){label(v,title,24,y);co
 function button(v,title,y){const b=NS.NSButton.alloc.initWithFrame(NS.NSMakeRect(24,y,150,28));b.title=title;b.tag=Object.keys(controls).length+1;b.target=target;b.action='refresh:';v.addSubview(b);}
 function prepareOnButton(v){if(integerValue(props.F1ConsoleUsbS5Configured)!==1)return;nativeUsbS5PrepareOnButton=NS.NSButton.alloc.initWithFrame(NS.NSMakeRect(24,74,500,30));nativeUsbS5PrepareOnButton.title='初始化并保留 S5 USB 开启配置';nativeUsbS5PrepareOnButton.target=target;nativeUsbS5PrepareOnButton.action='prepareUsbS5On:';v.addSubview(nativeUsbS5PrepareOnButton);label(v,'固件可能因此在 S5 向 USB 供电；实际供电状态无法确认。',24,42,520);}
 function addTab(t,v){const i=NS.NSTabViewItem.alloc.initWithIdentifier(t);i.label=t;i.view=v;tabs.addTabViewItem(i);}
-function enabled(){const authorization=adminSessionState(),authorized=authorization==='authorized',displayAvailable=displaySnapshot().available;if(reauthorizeButton)reauthorizeButton.hidden=authorization!=='denied'&&authorization!=='expired';Object.keys(controls).forEach(k=>{const c=controls[k];if(c.preferenceOnly){c.widget.enabled=true;return;}if(c.kind==='stageFamily'){c.widget.enabled=true;return;}if(c.command==='osd_suppress'){c.widget.enabled=true;return;}if(c.command==='display_enhance'){c.widget.enabled=displayAvailable;return;}if(c.command==='display_effect'||c.command==='display_reset'||c.command.indexOf('display_')===0){c.widget.enabled=displayAvailable&&displayEnabled;c.widget.hidden=!displayEnabled;return;}const hardwareCommand=c.hardwareCommand||c.command,availability=settingAvailability(hardwareCommand);c.widget.enabled=authorized&&availability.available&&availability.enabled&&(c.kind!=='profileApply'||rememberedProfileValue(hardwareCommand)!==null)&&(c.kind!=='boostTarget'||availability.value!==c.value);});if(nativeUsbS5PrepareOnButton)nativeUsbS5PrepareOnButton.enabled=usbS5PrepareOnGuardReason()===null;displayControlViews.forEach(view=>{view.hidden=!displayEnabled;});}
+function enabled(){const authorization=adminSessionState(),authorized=authorization==='authorized',displayAvailable=displaySnapshot().available;if(reauthorizeButton)reauthorizeButton.hidden=authorization!=='denied';Object.keys(controls).forEach(k=>{const c=controls[k];if(c.preferenceOnly){c.widget.enabled=true;return;}if(c.kind==='stageFamily'){c.widget.enabled=true;return;}if(c.command==='osd_suppress'){c.widget.enabled=true;return;}if(c.command==='display_enhance'){c.widget.enabled=displayAvailable;return;}if(c.command==='display_effect'||c.command==='display_reset'||c.command.indexOf('display_')===0){c.widget.enabled=displayAvailable&&displayEnabled;c.widget.hidden=!displayEnabled;return;}const hardwareCommand=c.hardwareCommand||c.command,availability=settingAvailability(hardwareCommand);c.widget.enabled=authorized&&availability.available&&availability.enabled&&(c.kind!=='profileApply'||rememberedProfileValue(hardwareCommand)!==null)&&(c.kind!=='boostTarget'||availability.value!==c.value);});if(nativeUsbS5PrepareOnButton)nativeUsbS5PrepareOnButton.enabled=usbS5PrepareOnGuardReason()===null;displayControlViews.forEach(view=>{view.hidden=!displayEnabled;});}
 function profileEntryText(){
  const state=props.F1State,entry=props.F1ConsoleProfileEntry;
  if(state==='armed'&&['emptyA0','empty80','empty00'].includes(entry))return '驱动已就绪';
@@ -502,10 +572,139 @@ function driverSnapshot(){const version=integerValue(val('F1ConsoleVersion',null
 function settingSnapshot(command){const availability=settingAvailability(command),local=!!LOCAL_COMMANDS[command],authorized=local||adminSessionAvailable(),reason=authorized?(availability.reason||availability.blockedReason||null):adminSessionReason(),snapshot={value:availability.value,available:availability.available&&authorized,requestable:availability.requestable===true&&authorized,enabled:availability.enabled&&authorized,reason,enableBlocked:availability.enableBlocked,blockedReason:availability.blockedReason,supportedValues:availability.supportedValues};if(command==='performance'||command==='zen_db')snapshot.rememberedValue=rememberedProfileValue(command);if(command==='usb_s5'){const configured=integerValue(props.F1ConsoleUsbS5Configured);snapshot.configured=configured===0||configured===1?configured:null;}return snapshot;}
 function displaySnapshot(){const available=mainDisplayBuiltin(),hasCurveAPI=typeof NS.CGGetDisplayTransferByFormula==='function'&&typeof NS.CGSetDisplayTransferByFormula==='function';let reason=!available?'无法确认内置主显示器':!hasCurveAPI?'显示曲线 API 不可用':null;if(!reason&&!validDisplayCurve(readDisplayCurve(NS.CGMainDisplayID())))reason='无法读取有效的内置显示器色彩曲线';return {enabled:displayEnabled,mode:selectedDisplayMode,available:!reason,reason,values:displayValues,supported:{brightness:true,temperature:true,gamma:true,red:true,blue:true,green:true},supportedValues:[0,1,2,3,4,5,6,7]};}
 function statusSnapshot(){try{if(typeof getStatus==='function')return getStatus();}catch(_){}return {text:statusLabel?String(statusLabel.stringValue):'就绪',kind:'info'};}
-function consoleModel(){const settings={};for(const command of ['performance','zen_db','boost','usb_s5','typec_port','touchpad_hotkey','ac_auto_power','keyboard_backlight','keyboard_power','backlight_idle','battery_health'])settings[command]=settingSnapshot(command);const osd=osdState();settings.osd_suppress={value:osd===null?null:osd?1:0,available:true,enabled:true,reason:osd===null?osdError||'OSD 状态未知':null,enableBlocked:false,blockedReason:null,supportedValues:[0,1]};settings.display=displaySnapshot();return {status:statusSnapshot(),system:systemMetrics,driver:driverSnapshot(),settings};}
+function consoleModel(){const settings={};for(const command of ['performance','zen_db','boost','usb_s5','typec_port','touchpad_hotkey','ac_auto_power','keyboard_backlight','keyboard_power','backlight_idle','battery_health'])settings[command]=settingSnapshot(command);const osd=osdState();settings.osd_suppress={value:osd===null?null:osd?1:0,available:true,enabled:true,reason:osd===null?osdError||'OSD 状态未知':null,enableBlocked:false,blockedReason:null,supportedValues:[0,1]};settings.display=displaySnapshot();return {status:statusSnapshot(),system:systemMetrics,driver:driverSnapshot(),notifications:noticeModel(),diagnostics:diagnosticModel(),settings};}
 function renderConsole(){if(!consoleWebView||!consolePageReady)return;try{const json=JSON.stringify(consoleModel()).replace(/\u2028/g,'\\u2028').replace(/\u2029/g,'\\u2029'),literal=JSON.stringify(json);consoleWebView.evaluateJavaScriptCompletionHandler('window.F1ConsoleRender(JSON.parse('+literal+'))',null);}catch(_) {}}
 function metrics(){if(stateLabel)stateLabel.stringValue=driverStatusText();readSystemMetrics();renderConsole();}
-function poll(){readProps();sync();enabled();metrics();}
+const noticeStates={
+ checking:'正在检查',installing:'正在安装',updating:'正在更新或修复',removing:'正在卸载',
+ current:'已安装，版本匹配',disabled:'未安装，自动安装已关闭',error:'操作未完成，请重试'
+};
+let noticeState='checking',noticeTask=null,noticeLabel=null,noticeInstallButton=null,noticeRemoveButton=null;
+function noticeModel(){
+ const busy=['checking','installing','updating','removing'].includes(noticeState);
+ return {text:noticeStates[noticeState],installTitle:noticeState==='disabled'?'安装':'重新安装',canInstall:!busy,canRemove:!busy&&noticeState!=='disabled'};
+}
+function showNoticeState(state){
+ noticeState=state;
+ if(noticeLabel){const model=noticeModel();noticeLabel.stringValue='通知助手：'+model.text;noticeInstallButton.title=model.installTitle;noticeInstallButton.enabled=model.canInstall;noticeRemoveButton.enabled=model.canRemove;}
+ renderConsole();
+}
+function startNoticeTask(flag,state){
+ if(noticeTask||!['--app-state','--app-install','--app-reinstall','--uninstall'].includes(flag))return;
+ try{
+  const root=consoleResourcePath();if(!root)throw Error('missing resources');
+  const task=NS.NSTask.alloc.init;
+  task.executableURL=NS.NSURL.fileURLWithPath(s('/bin/bash'));
+  task.arguments=['--',root+'/Notifications/Install-Notifications.command',flag];
+  task.standardOutput=task.standardError=NS.NSFileHandle.fileHandleWithNullDevice;
+  if(objcBool(task.launchAndReturnError(null))!==true)throw Error('launch failed');
+  noticeTask={task,flag};showNoticeState(state);
+ }catch(_){showNoticeState('error');}
+}
+function finishNoticeTask(){
+ if(!noticeTask)return;
+ try{
+  const {task,flag}=noticeTask;if(objcBool(task.isRunning)!==false)return;
+  const code=Number(task.terminationStatus);noticeTask=null;
+  if(code===12){showNoticeState('disabled');return;}
+  if(flag==='--app-state'&&(code===10||code===11)){
+   if(code===10){
+    const defaults=profileDefaults(),key=s('NoticeFirstInstallShown');
+    if(u(defaults.objectForKey(key))!==1){
+     APP.displayAlert('安装通知助手',{message:'通知助手用于显示 Fn 快捷键浮层，只安装到当前账户。可以在「设备信息 → 系统信息」中卸载。'});
+     defaults.setObjectForKey(NS.NSNumber.numberWithInteger(1),key);defaults.synchronize;
+    }
+   }
+   startNoticeTask('--app-install',code===10?'installing':'updating');return;
+  }
+  showNoticeState(code!==0?'error':flag==='--uninstall'?'disabled':'current');
+ }catch(_){noticeTask=null;showNoticeState('error');}
+}
+function manageNotice(key){
+ const model=noticeModel();
+ if(key==='notice_install'&&model.canInstall)startNoticeTask('--app-reinstall','installing');
+ if(key==='notice_remove'&&model.canRemove)startNoticeTask('--uninstall','removing');
+}
+const DIAGNOSTICS={
+ diag_status:['驱动状态','Diagnostics/Check-Console-Status.command'],
+ diag_route:['按键路由','Diagnostics/Check-Key-Route.command'],
+ diag_f5:['Fn+F5 切档','Notifications/Install-Notifications.command','--check'],
+ diag_f4:['Fn+F4 强冷','Notifications/Install-Notifications.command','--check-fan'],
+ diag_pad:['触控板双击','Notifications/Install-Notifications.command','--check-pad']
+};
+const diagLimit=128*1024;
+let diagJob=null,diagText='',diagStatus='未运行',diagNative=null;
+function diagnosticModel(){return {busy:!!diagJob,text:diagText,status:diagStatus};}
+function publishDiagnostic(){
+ if(diagNative){
+  diagNative.status.stringValue=diagStatus;diagNative.run.enabled=!diagJob;diagNative.stop.enabled=!!diagJob;diagNative.copy.enabled=!!diagText;
+  if(String(u(diagNative.output.string))!==diagText){diagNative.output.string=diagText;diagNative.output.scrollRangeToVisible(NS.NSMakeRange(diagText.length,0));}
+ }
+ if(consoleWebView&&consolePageReady){
+  const literal=JSON.stringify(diagnosticModel()).replace(/\u2028/g,'\\u2028').replace(/\u2029/g,'\\u2029');
+  consoleWebView.evaluateJavaScriptCompletionHandler('window.F1ConsoleDiagnostics('+literal+')',null);
+ }
+}
+function endDiagnostic(status,terminate){
+ const job=diagJob;diagJob=null;
+ if(job){
+  try{NS.NSNotificationCenter.defaultCenter.removeObserverNameObject(target,NS.NSFileHandleReadCompletionNotification,job.reader);}catch(_){}
+  try{if(terminate&&objcBool(job.task.isRunning)===true)job.task.terminate;}catch(_){}
+  try{job.reader.closeFile;}catch(_){}
+ }
+ diagStatus=status;publishDiagnostic();
+}
+function startDiagnostic(key){
+ if(diagJob||!Object.prototype.hasOwnProperty.call(DIAGNOSTICS,key))return;
+ const [title,script,flag]=DIAGNOSTICS[key];
+ diagText='';diagStatus=title+'：正在检查';
+ try{
+  const root=consoleResourcePath();if(!root)throw Error('缺少 App 资源');
+  const task=NS.NSTask.alloc.init,pipe=NS.NSPipe.pipe,reader=pipe.fileHandleForReading;
+  task.executableURL=NS.NSURL.fileURLWithPath(s('/bin/bash'));
+  task.arguments=['--',root+'/'+script].concat(flag?[flag]:[]);
+  task.standardOutput=pipe;task.standardError=pipe;task.standardInput=NS.NSFileHandle.fileHandleWithNullDevice;
+  diagJob={task,reader,buffer:NS.NSMutableData.data,title,eof:false};
+  NS.NSNotificationCenter.defaultCenter.addObserverSelectorNameObject(target,'diagnosticOutput:',NS.NSFileHandleReadCompletionNotification,reader);
+  if(objcBool(task.launchAndReturnError(null))!==true)throw Error('无法启动脚本');
+  reader.readInBackgroundAndNotify;publishDiagnostic();
+ }catch(_){endDiagnostic(title+'：启动失败',true);}
+}
+function finishDiagnostic(){
+ const job=diagJob;
+ if(job&&job.eof&&objcBool(job.task.isRunning)===false){
+  const code=Number(job.task.terminationStatus);
+  endDiagnostic(job.title+(code===0?'：已完成':'：失败（退出码 '+code+'）'),false);
+ }
+}
+function receiveDiagnostic(note){
+ const job=diagJob;if(!job||!objcBool(job.reader.isEqual(note.object)))return;
+ try{
+  const info=note.userInfo,data=info.objectForKey(NS.NSFileHandleNotificationDataItem);
+  if(Number(u(info.objectForKey(s('NSFileHandleError'))))>0)throw Error('read error');
+  if(!Number(data.length)){job.eof=true;finishDiagnostic();return;}
+  if(Number(job.buffer.length)+Number(data.length)>diagLimit){endDiagnostic(job.title+'：报告达到大小上限，已停止',true);return;}
+  // Decode the accumulated bytes: a multibyte character can span two pipe reads.
+  job.buffer.appendData(data);
+  const decoded=u(NS.NSString.alloc.initWithDataEncoding(job.buffer,NS.NSUTF8StringEncoding));
+  if(typeof decoded==='string')diagText=decoded.split(String(u(NS.NSHomeDirectory()))+'/').join('~/');
+  job.reader.readInBackgroundAndNotify;
+  publishDiagnostic();
+ }catch(_){endDiagnostic(job.title+'：读取报告失败',true);}
+}
+function diagnosticAction(key){
+ if(key==='diag_copy'){
+  if(!diagText)return;
+  try{const board=NS.NSPasteboard.generalPasteboard;board.clearContents;
+   if(!objcBool(board.setStringForType(s(diagText),NS.NSPasteboardTypeString)))throw Error();
+   setStatus('诊断报告已复制','success');
+  }catch(_){setStatus('复制诊断报告失败','error');}
+  renderConsole();return;
+ }
+ if(key==='diag_stop'){if(diagJob)endDiagnostic(diagJob.title+'：已停止',true);return;}
+ startDiagnostic(key);
+}
+function poll(){finishDiagnostic();finishNoticeTask();readProps();sync();enabled();metrics();}
 function standardAdditionsErrorNumber(error){
  for(const candidate of [error&&error.number,error&&error.errorNumber]){
   if(typeof candidate==='number'&&Number.isSafeInteger(candidate))return candidate;
@@ -545,7 +744,10 @@ function localFileURL(url){try{return !!url&&objcBool(url.isFileURL)===true&&loc
 function committedLocalPage(){try{return !!consoleWebView&&!!consoleIndexURL&&localFileURL(consoleWebView.URL);}catch(_){return false;}}
 function mainFrameLocalMessage(message){try{const frame=message.frameInfo;if(!frame||objcBool(frame.isMainFrame)!==true)return false;const request=frame.request,url=request&&request.URL;return localFileURL(url)&&committedLocalPage();}catch(_){return false;}}
 const BRIDGE_KEYS=new Set([...Object.keys(RULES).filter(key=>key!=='performance'&&key!=='zen_db'&&key!=='usb_s5_prepare'&&key!=='usb_s5_prepare_on'),...DISPLAY_RANGE_COMMANDS,'remember_performance','remember_zen_db','apply_performance','apply_zen_db','confirm_usb_s5_prepare','confirm_usb_s5_prepare_on','display_reset','refresh','device_info']);
-function handleBridgeMessage(message){try{if(!mainFrameLocalMessage(message))return;const body=deep(message.body);if(!body||typeof body!=='object'||Array.isArray(body))return;const keys=Object.keys(body);if(keys.length!==2||!Object.prototype.hasOwnProperty.call(body,'key')||!Object.prototype.hasOwnProperty.call(body,'value')||typeof body.key!=='string')return;if(body.key==='ready'&&body.value===null){consolePageReady=true;renderConsole();return;}if(body.key==='refresh'&&body.value===0){poll();return;}if(body.key==='device_info'&&body.value===0){readDiskDetails();renderConsole();return;}if(body.key==='authorize'&&body.value===0){reauthorizeExplicitly();renderConsole();return;}if(body.key==='confirm_usb_s5_prepare'||body.key==='confirm_usb_s5_prepare_on'){if(body.value!==0)return;requestUsbS5PrepareConfirmation(body.key==='confirm_usb_s5_prepare_on');sync();enabled();renderConsole();return;}if(!BRIDGE_KEYS.has(body.key)||typeof body.value!=='number'||!Number.isSafeInteger(body.value))return;if(body.key==='remember_performance'&&!validRememberedProfileValue('performance',body.value))return;if(body.key==='remember_zen_db'&&!validRememberedProfileValue('zen_db',body.value))return;if((body.key==='apply_performance'||body.key==='apply_zen_db')&&body.value!==0)return;if(DISPLAY_RANGE_COMMANDS.has(body.key)){if(body.value < -50 || body.value > 50)return;}else if(body.key==='display_reset'){if(body.value!==0)return;}else if(!['remember_performance','remember_zen_db','apply_performance','apply_zen_db'].includes(body.key)){const rule=RULES[body.key];if(!rule||body.value<rule[0]||body.value>rule[1])return;}dispatchCommand(body.key,body.value);sync();enabled();renderConsole();}catch(_){}}
+function handleBridgeMessage(message){try{if(!mainFrameLocalMessage(message))return;const body=deep(message.body);if(!body||typeof body!=='object'||Array.isArray(body))return;const keys=Object.keys(body);if(keys.length!==2||!Object.prototype.hasOwnProperty.call(body,'key')||!Object.prototype.hasOwnProperty.call(body,'value')||typeof body.key!=='string')return;
+ if(body.key==='notice_install'||body.key==='notice_remove'){if(body.value===0)manageNotice(body.key);return;}
+ if(body.key.startsWith('diag_')){if(body.value===0)diagnosticAction(body.key);return;}
+ if(body.key==='ready'&&body.value===null){consolePageReady=true;renderConsole();return;}if(body.key==='refresh'&&body.value===0){poll();return;}if(body.key==='device_info'&&body.value===0){readDiskDetails();renderConsole();return;}if(body.key==='authorize'&&body.value===0){reauthorizeExplicitly();renderConsole();return;}if(body.key==='confirm_usb_s5_prepare'||body.key==='confirm_usb_s5_prepare_on'){if(body.value!==0)return;requestUsbS5PrepareConfirmation(body.key==='confirm_usb_s5_prepare_on');sync();enabled();renderConsole();return;}if(!BRIDGE_KEYS.has(body.key)||typeof body.value!=='number'||!Number.isSafeInteger(body.value))return;if(body.key==='remember_performance'&&!validRememberedProfileValue('performance',body.value))return;if(body.key==='remember_zen_db'&&!validRememberedProfileValue('zen_db',body.value))return;if((body.key==='apply_performance'||body.key==='apply_zen_db')&&body.value!==0)return;if(DISPLAY_RANGE_COMMANDS.has(body.key)){if(body.value < -50 || body.value > 50)return;}else if(body.key==='display_reset'){if(body.value!==0)return;}else if(!['remember_performance','remember_zen_db','apply_performance','apply_zen_db'].includes(body.key)){const rule=RULES[body.key];if(!rule||body.value<rule[0]||body.value>rule[1])return;}dispatchCommand(body.key,body.value);sync();enabled();renderConsole();}catch(_){}}
 function consoleResourcePath(){try{return String(u(NS.NSProcessInfo.processInfo.environment.objectForKey(s('F1_CONSOLE_RESOURCES')))||'').trim();}catch(_){return '';}}
 function configureConsoleWebView(root){consoleResourceRoot=consoleResourcePath();if(!consoleResourceRoot)throw Error('F1_CONSOLE_RESOURCES is unavailable');consoleIndexURL=NS.NSURL.fileURLWithPath(s(consoleResourceRoot+'/console/index.html'));
  const effect=NS.NSVisualEffectView.alloc.initWithFrame(root.bounds);effect.material=NS.NSVisualEffectMaterialUnderWindowBackground;effect.blendingMode=NS.NSVisualEffectBlendingModeBehindWindow;effect.state=NS.NSVisualEffectStateFollowsWindowActiveState;effect.autoresizingMask=NS.NSViewWidthSizable|NS.NSViewHeightSizable;root.addSubview(effect);consoleVisualEffect=effect;
@@ -560,8 +762,15 @@ const targetMethods={
  'reauthorize:':{types:['void',['id']],implementation:function(){reauthorizeExplicitly();sync();enabled();metrics();}},
   'prepareUsbS5On:':{types:['void',['id']],implementation:function(){requestUsbS5PrepareConfirmation(true);sync();enabled();metrics();}},
  'refresh:':{types:['void',['id']],implementation:function(){poll();}},
+ 'noticeInstall:':{types:['void',['id']],implementation:function(){manageNotice('notice_install');}},
+ 'noticeRemove:':{types:['void',['id']],implementation:function(){manageNotice('notice_remove');}},
+ 'diagnosticOutput:':{types:['void',['id']],implementation:function(note){receiveDiagnostic(note);}},
+ 'diagnosticRun:':{types:['void',['id']],implementation:function(){startDiagnostic(Object.keys(DIAGNOSTICS)[Number(diagNative.menu.indexOfSelectedItem)]);}},
+ 'diagnosticStop:':{types:['void',['id']],implementation:function(){diagnosticAction('diag_stop');}},
+ 'diagnosticCopy:':{types:['void',['id']],implementation:function(){diagnosticAction('diag_copy');}},
  'authorizeStartup:':{types:['void',['id']],implementation:function(){authorizeAtStartup();}},
- 'windowWillClose:':{types:['void',['id']],implementation:function(){restoreDisplay();try{NSApp.terminate(null);}catch(_){} }},
+ 'windowWillClose:':{types:['void',['id']],implementation:function(){closeAppGrant();restoreDisplay();try{NSApp.terminate(null);}catch(_){} }},
+ 'applicationWillTerminate:':{types:['void',['id']],implementation:function(){if(diagJob)endDiagnostic('已停止',true);closeAppGrant();}},
  'windowShouldClose:':{types:['bool',['id']],implementation:function(){if(ownedDisplay&&!restoreDisplay()){setStatus('无法安全恢复显示器原曲线；应用仍保持打开','error');return false;}try{NSApp.terminate(null);}catch(_){} return true;}},
  'applicationShouldTerminate:':{types:['bool',['id']],implementation:function(){if(ownedDisplay&&!restoreDisplay()){setStatus('无法安全恢复显示器原曲线；已取消退出','error');return false;}return true;}},
  'userContentController:didReceiveScriptMessage:':{types:['void',['id','id']],implementation:function(_controller,message){handleBridgeMessage(message);}},
@@ -592,6 +801,17 @@ function buildNativeFallback(failureMessage){readProps();try{NSApp.setActivation
  const d=page('显示');check(d,'displayMaster','色彩增强',330,'display_enhance',null);displayPopup(d);displayRangeSlider(d,'brightness','亮度',238);displayRangeSlider(d,'temperature','色温',205);displayRangeSlider(d,'gamma','伽马',172);displayRangeSlider(d,'red','红色',139);displayRangeSlider(d,'blue','蓝色',106);displayRangeSlider(d,'green','绿色',73);label(d,'原生调整仅作用于已确认的内置主显示器。',24,40,520);
  const k=page('灯光');check(k,'keyboardPower','键盘背光',320,'keyboard_power','keyboard_power');slider(k,'backlight','键盘背光亮度（1-2）',275,1,2,'keyboard_backlight','keyboard_backlight');popup(k,'idle','背光空闲关闭（秒）',['关闭','15','30'],[0,15,30],230,'backlight_idle','backlight_idle');label(k,'开关与亮度独立；空闲计时只恢复由计时器自己关闭的背光。',24,185,520);
  const g=page('设备信息');monitorLabel=label(g,'系统信息',24,330,520);systemLabel=label(g,'macOS 信息读取中…',24,295,520);hardwareLabel=label(g,'机型信息读取中…',24,260,520);powerLabel=label(g,'电源状态读取中…',24,225,520);loadLabel=label(g,'负载读取中…',24,190,520);stateLabel=label(g,'驱动 ABI：未连接    状态：未知',24,155,520);button(g,'刷新驱动状态',115);
- addTab('常规',o);addTab('性能',p);addTab('电池',pw);addTab('显示',d);addTab('灯光',k);addTab('设备信息',g);statusLabel=label(root,'就绪',24,18,430);reauthorizeButton=NS.NSButton.alloc.initWithFrame(NS.NSMakeRect(470,15,126,30));reauthorizeButton.title='重新授权';reauthorizeButton.target=target;reauthorizeButton.action='reauthorize:';reauthorizeButton.hidden=true;root.addSubview(reauthorizeButton);win.delegate=target;try{NSApp.delegate=target;}catch(_){}win.contentView=root;const osdStateValue=osdState();controls.osd.widget.state=osdStateValue===null?(NS.NSControlStateValueMixed||2):osdStateValue?NS.NSControlStateValueOn:NS.NSControlStateValueOff;sync();enabled();if(failureMessage)setStatus('网页界面不可用，已切换到原生界面：'+failureMessage,'error');metrics();win.center;win.makeKeyAndOrderFront(null);try{NS.NSTimer.scheduledTimerWithTimeIntervalTargetSelectorUserInfoRepeats(3,target,'refresh:',null,true);}catch(_){} }
+ noticeLabel=label(g,'通知助手',24,76,500);
+ function noticeButton(x,action,title){const b=NS.NSButton.alloc.initWithFrame(NS.NSMakeRect(x,40,110,28));b.title=title;b.target=target;b.action=action;g.addSubview(b);return b;}
+ noticeInstallButton=noticeButton(24,'noticeInstall:','安装');noticeRemoveButton=noticeButton(144,'noticeRemove:','卸载');showNoticeState(noticeState);
+ const dg=page('设备诊断'),menu=NS.NSPopUpButton.alloc.initWithFramePullsDown(NS.NSMakeRect(24,330,160,30),false);
+ Object.keys(DIAGNOSTICS).forEach(key=>menu.addItemWithTitle(DIAGNOSTICS[key][0]));menu.selectItemAtIndex(0);dg.addSubview(menu);
+ function diagButton(x,title,action){const b=NS.NSButton.alloc.initWithFrame(NS.NSMakeRect(x,330,95,30));b.title=title;b.target=target;b.action=action;dg.addSubview(b);return b;}
+ const scroll=NS.NSScrollView.alloc.initWithFrame(NS.NSMakeRect(24,18,510,265)),output=NS.NSTextView.alloc.initWithFrame(NS.NSMakeRect(0,0,490,265));
+ output.editable=false;output.selectable=true;output.verticallyResizable=true;output.textContainer.widthTracksTextView=true;scroll.hasVerticalScroller=true;scroll.documentView=output;dg.addSubview(scroll);
+ diagNative={menu,output,status:label(dg,diagStatus,24,295,510),run:diagButton(190,'运行','diagnosticRun:'),stop:diagButton(290,'停止','diagnosticStop:'),copy:diagButton(390,'复制报告','diagnosticCopy:')};
+ publishDiagnostic();
+ addTab('常规',o);addTab('性能',p);addTab('电池',pw);addTab('显示',d);addTab('灯光',k);addTab('设备信息',g);addTab('设备诊断',dg);
+ statusLabel=label(root,'就绪',24,18,430);reauthorizeButton=NS.NSButton.alloc.initWithFrame(NS.NSMakeRect(470,15,126,30));reauthorizeButton.title='重新授权';reauthorizeButton.target=target;reauthorizeButton.action='reauthorize:';reauthorizeButton.hidden=true;root.addSubview(reauthorizeButton);win.delegate=target;try{NSApp.delegate=target;}catch(_){}win.contentView=root;const osdStateValue=osdState();controls.osd.widget.state=osdStateValue===null?(NS.NSControlStateValueMixed||2):osdStateValue?NS.NSControlStateValueOn:NS.NSControlStateValueOff;sync();enabled();if(failureMessage)setStatus('网页界面不可用，已切换到原生界面：'+failureMessage,'error');metrics();win.center;win.makeKeyAndOrderFront(null);try{NS.NSTimer.scheduledTimerWithTimeIntervalTargetSelectorUserInfoRepeats(3,target,'refresh:',null,true);}catch(_){} }
 function build(){readProps();readSystemMetrics();try{NSApp.setActivationPolicy(NS.NSApplicationActivationPolicyRegular);}catch(_){}const width=1080,height=640;win=NS.NSWindow.alloc.initWithContentRectStyleMaskBackingDefer(NS.NSMakeRect(0,0,width,height),NS.NSTitledWindowMask|NS.NSClosableWindowMask|NS.NSResizableWindowMask,NS.NSBackingStoreBuffered,false);win.title='F1 Console';setNativeWindowSurface();try{win.setContentMinSize(NS.NSMakeSize(900,560));}catch(_){}const root=NS.NSView.alloc.initWithFrame(NS.NSMakeRect(0,0,width,height));try{configureConsoleWebView(root);}catch(error){buildNativeFallback(String(error&&error.message||error));return;}win.delegate=target;try{NSApp.delegate=target;}catch(_){}win.contentView=root;win.center;win.makeKeyAndOrderFront(null);metrics();try{NS.NSTimer.scheduledTimerWithTimeIntervalTargetSelectorUserInfoRepeats(3,target,'refresh:',null,true);}catch(_){} }
-try{build();NSApp.activateIgnoringOtherApps(true);NS.NSTimer.scheduledTimerWithTimeIntervalTargetSelectorUserInfoRepeats(0.25,target,'authorizeStartup:',null,false);NSApp.run;}catch(e){APP.displayAlert(UI_NAME,{message:'无法启动控制台：'+e});}
+try{build();NSApp.activateIgnoringOtherApps(true);startNoticeTask('--app-state','checking');NS.NSTimer.scheduledTimerWithTimeIntervalTargetSelectorUserInfoRepeats(0.25,target,'authorizeStartup:',null,false);NSApp.run;}catch(e){APP.displayAlert(UI_NAME,{message:'无法启动控制台：'+e});}

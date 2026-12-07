@@ -21,7 +21,6 @@ const elevatedReads = [];
 const boxedNilKeys = new Set();
 let elevatedServiceCount = 1;
 let elevatedWriteCalls = 0;
-let lastElevatedResult = null;
 let keepNextPresetOpposite = null;
 let currentCurve = [0, 1, 1, 0, 1, 1, 0, 1, 1];
 let marker = false;
@@ -73,24 +72,38 @@ function unquoteShellArgument(value) {
   }
   return result;
 }
-function executeElevatedScript(script) {
-  const prefix = '/usr/bin/osascript -l JavaScript -e ';
-  const js = unquoteShellArgument(script.slice(prefix.length));
-  const properties = {};
-  const elevatedNS = {
+let pendingTicket=null, ticketCounter=0, granted=false;
+function driverBridge(admin) {
+  let reads=[];
+  return {
     IOServiceMatching: name => name,
-    IOServiceGetMatchingServices(_master, name, iteratorRef) { assert.equal(name, 'F1Profile'); iteratorRef[0] = { index: 0 }; return 0; },
+    IOServiceGetMatchingServices(_master, name, iteratorRef) { assert.equal(name, 'F1Profile'); reads=[]; iteratorRef[0] = { index: 0 }; return 0; },
     IOIteratorNext(iterator) { return iterator.index++ < elevatedServiceCount ? { id: iterator.index } : null; },
     IOObjectRelease() {},
     IORegistryEntryCreateCFProperty(_service, key) {
+      key=String(key); reads.push([key,fakeProps[key]]);
+      if(key==='F1ConsolePendingTicket')return pendingTicket;
       elevatedReads.push([key, fakeProps[key]]);
       if (boxedNilKeys.has(key) && !Object.hasOwn(fakeProps, key)) return { isNil: () => true };
       return fakeProps[key];
     },
-    NSMutableDictionary: { dictionaryWithCapacity: () => ({ setObjectForKey(value, key) { properties[key] = value; } }) },
+    NSMutableDictionary: { dictionaryWithCapacity: () => ({ fields:{},setObjectForKey(value,key){this.fields[String(key)]=typeof value==='number'?value:String(value);} }) },
     NSString: { stringWithString: value => value },
     NSNumber: { numberWithUnsignedLongLong: value => value },
     IORegistryEntrySetCFProperties(_service, request) {
+      const properties=request.fields;
+      if(properties.F1ConsoleSession){
+        const op=properties.F1ConsoleSession;
+        if(op==='prepare'&&!admin){pendingTicket='1234-'+(++ticketCounter).toString(16);return 0;}
+        if(op==='close'&&!admin){granted=false;pendingTicket=null;return 0;}
+        if(!pendingTicket||properties.F1ConsoleTicket!==pendingTicket)return 1;
+        if(op==='check'&&!admin)return 0;
+        if(op==='grant'&&admin){granted=true;pendingTicket=null;return 0;}
+        return 1;
+      }
+      assert.equal(admin,false,'hardware writes run in the ordinary App');
+      writes++;adminScripts.push(JSON.stringify(reads));
+      if(writerAuthorizationError||!granted)return 0xe00002c1;
       const command = properties.F1ConsoleCommand, value = properties.F1ConsoleValue;
       const key = { performance: 'F1ConsolePerformance', zen_db: 'F1ConsoleZenDb', boost: 'F1ConsoleBoost', usb_s5: 'F1ConsoleUsbS5', typec_port: 'F1ConsoleTypeCPort', touchpad_hotkey: 'F1ConsoleTouchpadHotkey', ac_auto_power: 'F1ConsoleAcAutoPower', keyboard_backlight: 'F1ConsoleKeyboardBacklight', keyboard_power: 'F1ConsoleKeyboardPower', backlight_idle: 'F1ConsoleBacklightIdle', battery_health: 'F1ConsoleBatteryHealth' }[command];
       if (command === 'preset') {
@@ -146,7 +159,6 @@ function executeElevatedScript(script) {
       return 0;
     },
   };
-  return vm.runInNewContext(js, { ObjC: { import() {}, unwrap: value => value }, $: elevatedNS, Ref: () => [0] });
 }
 function mockOSDHelper(operation) {
   helperCalls.push(operation);
@@ -186,7 +198,7 @@ const app = { includeStandardAdditions: true, displayDialog(message, options) {
   return { buttonReturned: dialogButtonReturned };
 }, doShellScript(script, options = {}) {
   shellCalls.push({ script, options });
-  if (script === '/usr/bin/true') {
+  if (script.startsWith('/usr/bin/osascript -l JavaScript -e ')) {
     adminPreflightCalls++;
     assert.equal(options.administratorPrivileges, true, 'startup preflight requests the system admin authorization dialog');
     assert.equal(options.alteringLineEndings, false, 'authorization preflight preserves the system script output format');
@@ -194,7 +206,8 @@ const app = { includeStandardAdditions: true, displayDialog(message, options) {
     assert.equal(activateCalls, 1, 'the ordinary UI is activated before requesting authorization');
     assert.equal(runCalls, 1, 'the authorization request waits until AppKit enters its event loop');
     if (adminPreflightError) throw new Error(adminPreflightError);
-    return '';
+    const js=unquoteShellArgument(script.slice('/usr/bin/osascript -l JavaScript -e '.length));
+    return String(vm.runInNewContext(js,{ObjC:{import(){},unwrap:v=>v},$:driverBridge(true),Ref:()=>[0]}));
   }
   if (script.includes('/usr/sbin/ioreg -a -r -c F1Profile')) return '<plist fixture />';
   if (script.includes('/usr/sbin/ioreg -r -c F1Profile -l -d 1 -w 0')) {
@@ -208,13 +221,7 @@ const app = { includeStandardAdditions: true, displayDialog(message, options) {
   }
   if (failMetricCommands && (/\/usr\/sbin\/sysctl|\/usr\/bin\/pmset|\/usr\/bin\/vm_stat|\/bin\/df/.test(script))) throw new Error('mock metric failure');
   for (const [command, output] of Object.entries(metricOutputs)) if (script.includes(command)) return output;
-  if (script.includes('/usr/bin/osascript -l JavaScript -e ')) {
-    writes++;
-    adminScripts.push(script);
-    if (writerAuthorizationError) throw new Error(writerAuthorizationError);
-    lastElevatedResult = executeElevatedScript(script);
-    return lastElevatedResult;
-  }
+  assert.notEqual(options.administratorPrivileges,true,'only the one-time driver grant may elevate');
   return '';
 }, displayAlert() { alertCount++; } };
 function view(extra = {}) {
@@ -283,6 +290,9 @@ const NS = {
   NSTextField: {
     labelWithString: () => view({ stringValue: '' }),
   },
+  NSScrollView:{alloc:{initWithFrame:()=>view()}},
+  NSTextView:{alloc:{initWithFrame:()=>view({string:'',textContainer:{},scrollRangeToVisible(){}})}},
+  NSMakeRange:(location,length)=>({location,length}),
   NSFont: { boldSystemFontOfSize: () => ({}) },
   NSPopUpButton: { alloc: { initWithFramePullsDown: () => view({ items: [], addItemWithTitle(title) { this.items.push(title); }, selectItemAtIndex(index) { this.index = index; }, get indexOfSelectedItem() { return this.index; } }) } },
   NSButton: { alloc: { initWithFrame: () => { const b = view({ setButtonType(type) { this.buttonType = type; } }); nativeButtons.push(b); return b; } } },
@@ -299,6 +309,9 @@ const NS = {
   NSProcessInfo: { processInfo: { operatingSystemVersionString: 'mock macOS', environment: { objectForKey: key => String(key) === 'F1_CONSOLE_RESOURCES' ? '/tmp/F1Console/Contents/Resources' : null } } },
 };
 let methods;
+const localBridge=driverBridge(false);
+for(const key of Object.keys(localBridge))if(key!=='NSString'&&key!=='NSNumber')NS[key]=localBridge[key];
+Object.assign(NS.NSNumber,localBridge.NSNumber);
 const ObjC = {
   import() {},
   unwrap: value => value && value.__nsNumber ? value.integerValue : value,
@@ -334,7 +347,14 @@ assert.equal(webViewLoads, 1, 'normal launch loads the packaged WebKit UI rather
 assert.equal(adminPreflightCalls, 1, 'startup asks for administrator authorization once');
 assert.equal(adminScripts.length, 0, 'startup authorization runs no hardware command');
 assert.equal(elevatedWriteCalls, 0, 'startup never writes driver properties');
-assert.equal(api.getAdminSession().state, 'authorized', 'successful startup preflight enables a short-lived hardware session');
+assert.equal(api.getAdminSession().state, 'authorized', 'startup grants the running App a hardware session');
+{
+  const old=NS.IORegistryEntryCreateCFProperties, before=shellCalls.length;
+  NS.IORegistryEntryCreateCFProperties=(_service,out)=>{out[0]={IOClass:'F1Profile',F1ConsoleVersion:1};return 0;};
+  assert.equal(api.readProps().F1ConsoleVersion,1);
+  assert.equal(shellCalls.length,before,'native registry snapshots require no helper processes');
+  NS.IORegistryEntryCreateCFProperties=old; api.readProps();
+}
 assert.equal(nativeWindows[0].opaque, true, 'the native window has an opaque surface');
 assert.equal(nativeWindows[0].backgroundColor, NS.NSColor.windowBackgroundColor, 'the window uses the adaptive system background color');
 assert.equal(nativeWindows[0].titlebarAppearsTransparent, false, 'the native titlebar remains bordered and opaque');
@@ -643,7 +663,7 @@ assert.equal(adminPreflightCalls, nativeRetryPrompts + 1, 'native fallback reaut
 assert.equal(api.getAdminSession().state, 'denied', 'canceling native fallback reauthorization remains read-only');
 assert.equal(api.getReauthorizeButton().hidden, false, 'native fallback keeps the retry action available after cancellation');
 adminPreflightError = null;
-api.setAdminSessionForTest('authorized', Date.now() + 60_000);
+api.reauthorizeExplicitly();
 api.enabled();
 metricOutputs['/usr/sbin/sysctl -n hw.model'] = 'MacBookProMock\n';
 metricOutputs['/usr/sbin/sysctl -n machdep.cpu.brand_string'] = 'Mock Silicon CPU\n';
@@ -1030,7 +1050,6 @@ assert.equal(fakeProps.F1ConsoleFirmwarePowerMode, 1, 'full-sync status is accep
 assert.equal(api.consoleModel().driver.firmwarePowerMode, 1);
 assert.match(api.getStatus().text, /性能模式 · Low power/);
 assert.match(adminScripts.at(-1), /F1ConsolePresetRequest/);
-assert.match(adminScripts.at(-1), /object\.isNil\(\)/, 'the JXA reader recognizes boxed Objective-C nil as an absent property');
 assert.ok(elevatedReads.some(([key, value]) => key === 'F1ConsoleZenDb' && value === undefined), 'the boxed-nil path was exercised for the missing opposite family readback');
 
 fakeProps.F1ConsoleZenDb = 'not-a-number';
@@ -1184,6 +1203,28 @@ assert.equal(api.dispatchCommand('apply_performance', 0), false, 'a same-target 
 assert.equal(fakeProps.F1ConsolePresetRequest, requestBefore);
 nextPresetTargetOverride = 5;
 assert.equal(api.dispatchCommand('apply_performance', 0), false, 'a fresh receipt for another target is rejected');
+Object.assign(fakeProps,{F1ConsolePresetWorkMs:4127,F1ConsolePresetEcMs:4104,F1ConsolePresetEfiMs:23});
+fakeProps.F1ConsolePresetEcBreakdown='CTXT:10/1000 MARK:6/1800 CCTX:29/360 SCAS:26/240';
+assert.equal(api.dispatchCommand('apply_performance', 0), true);
+assert.match(api.getStatus().text,/应用处理 \d+ ms；其中 EC 4104 ms，EFI 23 ms/);
+assert.match(api.getStatus().text,/现场 1000，标记 1800，逐步读表 360，写入核对 240，其他 704 ms/);
+fakeProps.F1ConsolePresetEcBreakdown+=' OWIT:2/500';
+assert.equal(api.dispatchCommand('apply_performance', 0), true);
+assert.match(api.getStatus().text,/写入核对 240，选档核对 500，其他 204 ms/);
+fakeProps.F1ConsolePresetEcBreakdown+=' OSET:1/20';
+assert.equal(api.dispatchCommand('apply_performance', 0), true);
+assert.match(api.getStatus().text,/原厂顺序写入 20，其他 184 ms/);
+fakeProps.F1ConsolePresetEcBreakdown+=' CBEG:1/140';
+assert.equal(api.dispatchCommand('apply_performance', 0), true);
+assert.match(api.getStatus().text,/原厂顺序写入 20，首次接管 140，其他 44 ms/);
+fakeProps.F1ConsolePresetEcBreakdown=fakeProps.F1ConsolePresetEcBreakdown.replace('CBEG:1/140','CBEG:0/0');
+assert.equal(api.dispatchCommand('apply_performance', 0), true);
+assert.match(api.getStatus().text,/原厂顺序写入 20，其他 184 ms/);
+fakeProps.F1ConsolePresetEcMs=100;
+assert.equal(api.dispatchCommand('apply_performance', 0), true);
+assert.match(api.getStatus().text,/驱动 4127 ms/);
+assert.doesNotMatch(api.getStatus().text,/其中 EC/);
+for (const key of ['F1ConsolePresetWorkMs','F1ConsolePresetEcMs','F1ConsolePresetEfiMs','F1ConsolePresetEcBreakdown']) delete fakeProps[key];
 
 for (const [status, message] of [
   ['ec-applied-efi-unavailable', /EFI 服务不可用/],
@@ -1197,7 +1238,7 @@ for (const [status, message] of [
   assert.equal(api.dispatchCommand('apply_performance', 0), true, `${status} remains an explicitly reported EC success`);
   assert.equal(fakeProps.F1ConsolePresetRequest, requestBefore + 1);
   assert.match(api.getStatus().text, message);
-  assert.match(api.getStatus().text, /部分成功：档位已生效；BIOS/);
+  assert.match(api.getStatus().text, /部分成功：档位已下发；BIOS/);
   assert.equal(api.getStatus().kind, 'info');
 }
 
@@ -1216,7 +1257,7 @@ api.dispatchCommand('remember_zen_db', 20);
 assert.equal(api.dispatchCommand('apply_zen_db', 0), true, 'legacy/noEFI driver path remains available with explicit EC-only confirmation');
 assert.equal(fakeProps.F1ConsoleZenDb, 20);
 assert.equal(Number(fakeProps.F1ConsolePresetRequest || 0), legacyRequestBefore, 'legacy path never pretends to have an atomic firmware receipt');
-assert.match(api.getStatus().text, /档位已生效并读回：禅模式 · 20 dB/);
+assert.match(api.getStatus().text, /档位已下发：禅模式 · 20 dB/);
 assert.match(api.getStatus().text, /未同步/);
 
 const displayPopup = api.controls.displayEffect;
@@ -1422,13 +1463,10 @@ const elevatedWritesBeforeProfile = elevatedWriteCalls;
 methods['action:'].implementation({ tag: api.controls.applyPerformance.widget.tag });
 assert.equal(writes > 0, true);
 assert.equal(adminScripts.length, adminCountBeforeProfileWrite + 1, 'the selected hardware action uses the privileged writer');
-assert.equal(elevatedWriteCalls, elevatedWritesBeforeProfile + 1, 'the generated privileged script executes through the native API mock: '+lastElevatedResult+' ('+api.getStatus().text+'; '+JSON.stringify(elevatedReads.slice(-3))+')');
+assert.equal(elevatedWriteCalls, elevatedWritesBeforeProfile + 1, 'the native writer reaches the driver: '+api.getStatus().text);
 const profileScript = adminScripts[adminCountBeforeProfileWrite];
-assert.ok(profileScript.includes('IOServiceMatching') && profileScript.includes('F1Profile'), 'privileged writer selects the same F1Profile class as the reader');
-assert.ok(profileScript.includes('IOServiceGetMatchingServices') && profileScript.includes('ambiguous'), 'privileged writer rejects duplicate services');
-assert.equal((profileScript.match(/IOServiceMatching/g) || []).length, 1, 'writer does not fall back to another class');
-assert.ok(profileScript.includes('F1State') && profileScript.includes('readString'), 'profile writes recheck the resident state');
-assert.equal(profileScript.includes('extra-stale'), false, 'a valid Boost state does not add a family-inference precondition to profile writes');
+assert.ok(profileScript.includes('F1State'), 'profile writes recheck the resident state');
+assert.equal(profileScript.includes('F1ConsoleBoost'),false,'no unrelated family-inference precondition');
 fakeProps.F1ConsoleCapabilities = 'touchpad_hotkey:0,1';
 fakeProps.F1ConsoleTouchpadHotkey = 0;
 api.readProps();
@@ -1481,17 +1519,16 @@ assert.equal(adminPreflightCalls, secondRetryPrompts + 1, 'a second explicit act
 assert.equal(api.getAdminSession().state, 'authorized');
 assert.equal(api.write('keyboard_backlight', 2), true, 'successful explicit reauthorization restores bounded hardware writes');
 const beforeExpiry = adminPreflightCalls;
-api.setAdminSessionForTest('authorized', Date.now() - 1);
-assert.equal(api.write('keyboard_backlight', 1), false, 'expired authorization blocks a hardware write');
-assert.equal(api.getAdminSession().state, 'expired');
-assert.match(api.consoleModel().settings.keyboard_backlight.reason, /重新授权/, 'expired hardware settings direct the user to explicit renewal');
-assert.equal(adminPreflightCalls, beforeExpiry, 'expiry never triggers a prompt from a hardware click');
+vm.runInContext('Date.now = () => '+(Date.now()+1000*60*60*24*30),context);
+assert.equal(api.write('keyboard_backlight', 1), true, 'an old wall-clock deadline cannot expire this task grant');
+assert.equal(api.getAdminSession().state, 'authorized');
+assert.equal(adminPreflightCalls, beforeExpiry, 'ordinary writes never elevate');
 const beforeRemoteRetry = adminPreflightCalls;
 bridge({ key: 'authorize', value: 0 }, { isMainFrame: true, request: { URL: { path: 'https://example.invalid/', isFileURL: false } } });
 assert.equal(adminPreflightCalls, beforeRemoteRetry, 'remote frames cannot request an authorization prompt');
 bridge({ key: 'authorize', value: 0 });
-assert.equal(api.getAdminSession().state, 'authorized', 'the visible explicit retry also renews an expired session');
-writerAuthorizationError = 'User canceled';
+assert.equal(adminPreflightCalls,beforeExpiry,'an active session never requests authorization again');
+writerAuthorizationError = 'revoked';
 const beforeWriterAuthorizationCancel = adminScripts.length;
 assert.equal(api.write('keyboard_backlight', 1), false, 'canceling an OS reauthentication during a writer call fails closed');
 assert.equal(api.getAdminSession().state, 'denied', 'write-time authorization cancellation latches the session read-only');
@@ -1505,8 +1542,68 @@ bridge({ key: 'authorize', value: 0 });
 assert.equal(adminPreflightCalls, beforeRenewAfterWriterCancel + 1, 'only explicit reauthorization retries after a writer-time cancellation');
 assert.equal(api.getAdminSession().state, 'authorized');
 
+methods['applicationWillTerminate:'].implementation();
+assert.equal(granted,false,'quit revokes the driver grant');
+assert.equal(api.write('keyboard_backlight',2),false,'a revoked task cannot write');
+const beforeMissing=adminPreflightCalls;
+elevatedServiceCount=0;
+api.reauthorizeExplicitly();
+assert.equal(api.adminSessionAvailable(),false);
+assert.equal(adminPreflightCalls,beforeMissing,'no system prompt for an unavailable driver');
+elevatedServiceCount=1;
+
 // The local marker suppresses every notification path, including faults.
-const notifySource = fs.readFileSync(path.join(__dirname, '../Tools/Notify.js'), 'utf8');
+const jobs=[];
+context.$.NSFileHandle={fileHandleWithNullDevice:{}};
+context.$.NSTask={alloc:{get init(){return {isRunning:true,launchAndReturnError(){
+  assert.deepEqual(Array.from(this.arguments).slice(0,2),['--','/tmp/F1Console/Contents/Resources/Notifications/Install-Notifications.command']);
+  assert.equal(this.executableURL.path,'/bin/bash');jobs.push(this);return true;
+}};}}};
+const noticeCheck=()=>vm.runInContext("startNoticeTask('--app-state','checking')",context);
+const noticeDone=code=>{Object.assign(jobs.at(-1),{isRunning:false,terminationStatus:code});vm.runInContext('finishNoticeTask()',context);};
+const lastFlag=()=>jobs.at(-1).arguments[2], beforeNotices=alertCount, beforeNoticeWrites=writes;
+noticeCheck();noticeDone(10);assert.equal(lastFlag(),'--app-install');assert.equal(alertCount,beforeNotices+1);
+noticeDone(1);noticeCheck();noticeDone(10);assert.equal(alertCount,beforeNotices+1);noticeDone(0);
+noticeCheck();noticeDone(11);assert.equal(lastFlag(),'--app-install');noticeDone(0);
+noticeCheck();const healthyCount=jobs.length;noticeDone(0);assert.equal(jobs.length,healthyCount);
+bridge({key:'notice_remove',value:9});assert.equal(jobs.length,healthyCount);
+bridge({key:'notice_remove',value:0});assert.equal(lastFlag(),'--uninstall');bridge({key:'notice_install',value:0});assert.equal(lastFlag(),'--uninstall');
+noticeDone(0);noticeCheck();const offCount=jobs.length;noticeDone(12);assert.equal(jobs.length,offCount);
+assert.equal(api.consoleModel().notifications.canRemove,false);
+bridge({key:'notice_install',value:0});assert.equal(lastFlag(),'--app-reinstall');noticeDone(0);
+assert.equal(api.consoleModel().notifications.canRemove,true);assert.equal(writes,beforeNoticeWrites);
+
+const diagTasks=[],diagReads=[],observed=new Set(),diagFlags={
+ diag_status:['Diagnostics/Check-Console-Status.command'],diag_route:['Diagnostics/Check-Key-Route.command'],
+ diag_f5:['Notifications/Install-Notifications.command','--check'],diag_f4:['Notifications/Install-Notifications.command','--check-fan'],
+ diag_pad:['Notifications/Install-Notifications.command','--check-pad']};
+context.$.NSFileHandleReadCompletionNotification='read';context.$.NSFileHandleNotificationDataItem='data';
+context.$.NSNotificationCenter={defaultCenter:{addObserverSelectorNameObject(_t,sel,_n,r){assert.equal(sel,'diagnosticOutput:');observed.add(r);},
+ removeObserverNameObject(_t,_n,r){observed.delete(r);}}};
+context.$.NSPipe={get pipe(){const r={isEqual:o=>r===o,get readInBackgroundAndNotify(){this.armed=true;},get closeFile(){this.closed=true;}};
+ diagReads.push(r);return {fileHandleForReading:r};}};
+context.$.NSMutableData={get data(){return {bytes:Buffer.alloc(0),get length(){return this.bytes.length;},appendData(b){this.bytes=Buffer.concat([this.bytes,b]);}};}};
+context.$.NSString.alloc={initWithDataEncoding:m=>{try{return new TextDecoder('utf-8',{fatal:true}).decode(m.bytes);}catch(_){return null;}}};
+context.$.NSTask={alloc:{get init(){return {isRunning:false,terminationStatus:0,launchAndReturnError(){diagTasks.push(this);this.isRunning=true;return true;},get terminate(){this.isRunning=false;}};}}};
+let copied='';context.$.NSPasteboardTypeString='str';context.$.NSPasteboard={generalPasteboard:{setStringForType(t){copied=String(t);return true;}}};
+const dmsg=(key,value=0)=>bridge({key,value}),dm=()=>api.consoleModel().diagnostics;
+const readChunk=(r,b)=>methods['diagnosticOutput:'].implementation({object:r,userInfo:{objectForKey:k=>String(k)==='data'?b:null}});
+dmsg('diag_invalid');dmsg('diag_f4',1);dmsg('diag_status','0');
+assert.equal(diagTasks.length,0);
+for(const [key,[path,flag]] of Object.entries(diagFlags)){
+ dmsg(key);const r=diagReads.at(-1),task=diagTasks.at(-1),count=diagTasks.length;
+ assert.deepEqual(Array.from(task.arguments),['--','/tmp/F1Console/Contents/Resources/'+path,...(flag?[flag]:[])]);
+ assert.equal(task.standardInput,context.$.NSFileHandle.fileHandleWithNullDevice);assert.equal(observed.has(r)&&r.armed,true);
+ dmsg('diag_status');assert.equal(count,diagTasks.length);
+ const b=Buffer.from('/tmp/user-path\n现在短按一次');readChunk(r,b.subarray(0,b.length-1));readChunk(r,b.subarray(-1));
+ assert.equal(dm().text,'~/user-path\n现在短按一次');dmsg('diag_copy');assert.equal(copied,dm().text);
+ if(key==='diag_f4'){dmsg('diag_stop');assert.match(dm().status,/已停止/);}
+ else {task.isRunning=false;task.terminationStatus=key==='diag_route'?1:0;readChunk(r,Buffer.alloc(0));assert.match(dm().status,key==='diag_route'?/退出码 1/:/已完成/);}
+ assert.equal(dm().busy,false);assert.equal(observed.size,0);assert.ok(r.closed);
+}
+assert.equal(writes,beforeNoticeWrites,'none of the report actions submits a driver write');
+
+const notifySource = fs.readFileSync(path.join(__dirname, '../app/F1Console.app/Contents/Resources/Notifications/Notify.js'), 'utf8');
 const notifyApp = { displayNotification() { throw new Error('notification should be suppressed'); }, doShellScript() { return ''; } };
 const notifyContext = vm.createContext({
   Application: { currentApplication: () => notifyApp },

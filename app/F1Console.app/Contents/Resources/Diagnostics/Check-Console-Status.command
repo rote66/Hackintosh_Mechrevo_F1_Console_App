@@ -241,10 +241,10 @@ console_loaded_kext_diagnostics() {
         return 0
     fi
     printf '来源=%s  bundle=local.mechrevo.F1Profile  version=%s  UUID=%s\n' "$source" "$version" "$uuid"
-    if [[ $version == 0.9.18 ]]; then
-        echo '本包预期 kext=0.9.18；本次加载版本号匹配。'
+    if [[ $version == 0.9.27 ]]; then
+        echo '本包预期 kext=0.9.27；本次加载版本号匹配。'
     else
-        echo "本包预期 kext=0.9.18；本次实际加载版本=${version}。"
+        echo "本包预期 kext=0.9.27；本次实际加载版本=${version}。"
     fi
     if [[ $uuid == unreported ]]; then
         echo '当前来源未提供可识别 UUID；不能用能力签名补作版本或二进制身份证明。'
@@ -506,7 +506,7 @@ console_live_hardware_diagnostics() {
 }
 
 console_status_report() {
-    /bin/bash "$1/Install-Notifications.command" --status
+    /bin/bash "$1/../Notifications/Install-Notifications.command" --status
 }
 
 main() {

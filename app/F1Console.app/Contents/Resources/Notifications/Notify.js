@@ -126,11 +126,12 @@ function smokeTest() {
     var path = diagnosticDir()+'notice-request';
     if (!$.NSFileManager.defaultManager.fileExistsAtPath(path)) return;
     var data = $.NSString.stringWithContentsOfFileEncodingError(path,$.NSUTF8StringEncoding,null);
-    var ticket = (ObjC.unwrap(data)||'').trim();
+    var request = (ObjC.unwrap(data)||'').trim(), silent=request.indexOf('quiet ')===0;
+    var ticket = silent?request.slice(6):request;
     if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(ticket) || ticket===lastTicket) return;
     lastTicket=ticket;
     var result='sent';
-    try { present('test','提示自检 · 没有切换档位',1800); }
+    try { if(!silent) present('test','提示自检 · 没有切换档位',1800); }
     catch (_) { result='error'; }
     record('notice-ack',ticket+' '+result);
 }
@@ -142,7 +143,7 @@ function observe(value,pad,source) {
     if (!old) { record(logfile,'baseline '+value); return; }
     var mode = value.split(':')[1];
     if (mode === 'ready') {
-        if (/:(fan-)?pending$/.test(old)) { try { hud('供电已改变 · 本次操作已取消',1600); } catch (_) {} }
+        if (/:(fan-)?pending$/.test(old)) { try { hud('本次切换未完成',1600); } catch (_) {} }
         record(logfile,'baseline '+value); return;
     }
     try {

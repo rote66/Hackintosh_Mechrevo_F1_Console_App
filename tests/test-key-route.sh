@@ -2,7 +2,7 @@
 set -eu
 set -o pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
-script="$root/Tools/Check-Key-Route.command"
+script="$root/app/F1Console.app/Contents/Resources/Diagnostics/Check-Key-Route.command"
 t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
 grep -q 'PROFILE_098=98527c527dbdf7dead5ca694c5bfe085bdeb8e0829be2ba503048066c7ae6406' "$script"
 grep -q 'PROFILE_099=567e62105b7199dacaac5c44095bb5889076acc0cf80c6cd47b656ed00fb9dff' "$script"
@@ -54,14 +54,15 @@ bash "$script" > "$t/duplicate-signature"
 grep -q 'Q53 路由：conflict/ambiguous' "$t/duplicate-signature"
 
 # Use the actual built A AML files to verify table-ID parsing and trusted hashes.
-pwrb=$(od -An -v -tx1 "$root/build/SSDT-F1-PWRB.aml" | tr -d '[:space:]')
-profile=$(od -An -v -tx1 "$root/build/SSDT-F1-PROFILE.aml" | tr -d '[:space:]')
+build_dir=${F1_BUILD_DIR:-"$root/build"}
+pwrb=$(od -An -v -tx1 "$build_dir/SSDT-F1-PWRB.aml" | tr -d '[:space:]')
+profile=$(od -An -v -tx1 "$build_dir/SSDT-F1-PROFILE.aml" | tr -d '[:space:]')
 dsdt=$(printf '%s' "$oem_dsdt" | perl -0777 -e 'my $hex = do { local $/; <STDIN> }; my ($find, $replace) = @ARGV; $hex =~ s/\Q$find\E/$replace/ or die "OEM signature absent\n"; die "replacement not unique\n" if index($hex, $find) >= 0; my $bytes = pack("H*", $hex); substr($bytes, 9, 1) = "\0"; substr($bytes, 9, 1) = chr((-unpack("%8C*", $bytes)) & 255); print unpack("H*", $bytes);' "$OEM" "$PATCHED")
 printf '"DSDT"=<%s>\n"SSDT-1"=<%s>\n"SSDT-2"=<%s>\n' "$dsdt" "$pwrb" "$profile" > "$fixture"
 bash "$script" > "$t/real-a"
 grep -q 'Q53 路由：patched' "$t/real-a"
 grep -q 'PwrKey SSDT：唯一有效表；已知 0.9.1 A / 0.9.7 共用哈希' "$t/real-a"
-grep -q 'F5Prof SSDT：唯一有效表；已知 0.9.17/0.9.18 共用表（RVER 24）' "$t/real-a"
+grep -q 'F5Prof SSDT：唯一有效表；已知 0.9.26 至 0.9.27 共用表（RVER 27/CBEG）' "$t/real-a"
 grep -q '两表均未见 F12 宏、映射或 RKAE' "$t/real-a"
 
 # A valid synthetic pair exercises the legacy F12 markers; an unmatched handler is partial.

@@ -5,9 +5,11 @@ const { resolve } = require('node:path');
 const assert = require('node:assert/strict');
 const index = pathToFileURL(resolve(__dirname, '../app/F1Console.app/Contents/Resources/console/index.html')).href;
 const output = process.env.F1_PREVIEW_DIR;
-const version = '1.3.11';
+const version = '1.3.22';
 const oemProfileFixture = `a01e28${'00'.repeat(48)}`;
 const fixture = {
+  notifications: {text:'已安装，版本匹配',installTitle:'重新安装',canInstall:true,canRemove:true},
+  diagnostics:{status:'未运行',text:'',busy:false},
   settings: {
     osd_suppress: {value:false,available:true},
     usb_s5: {value:null,available:false,reason:'USB S5 状态没有有效 EC 读回；未发送写入'},
@@ -201,7 +203,7 @@ async function checkBatteryPixels(gauge) {
           assert.equal(await usbToggle.getAttribute('aria-checked'),'mixed');
           assert.equal(await page.locator('button[data-key="confirm_usb_s5_prepare_on"]').count(),0);
           assert.match(await page.locator('.usb-config-evidence').innerText(),/1（开）/);
-          assert.match(await page.locator('.usb-prepare-status').innerText(),/F1Profile 0\.9\.18.*RVER=24\/WRDY/);
+          assert.match(await page.locator('.usb-prepare-status').innerText(),/F1Profile 0\.9\.27.*RVER=27\/WRDY/);
           assert.match(await page.locator('.usb-prepare-status').innerText(),/管理员授权会话不可用/);
           await noImplicitWrites('rendering configured-on state without the required driver marker');
 
@@ -483,6 +485,19 @@ async function checkBatteryPixels(gauge) {
           afterApply.driver.firmwarePowerMode=0;
           afterApply.settings.zen_db.value=30;
           afterApply.settings.boost.value=null;
+          const partial=structuredClone(afterApply);
+          partial.driver.presetStatus='ec-applied-efi-unverified';
+          partial.driver.firmwarePowerMode=1;
+          partial.status={kind:'info',text:'部分成功'};
+          const wrong=structuredClone(partial);
+          wrong.driver.presetTarget=2;
+          await page.evaluate(model=>window.F1ConsoleRender(model),wrong);
+          assert.equal(await page.locator('button[data-key="apply_zen_db"]').isEnabled(),false);
+          await page.evaluate(model=>window.F1ConsoleRender(model),partial);
+          assert.equal(await page.locator('button[data-key="apply_zen_db"]').isEnabled(),true,
+            'a matching terminal partial receipt stops waiting without claiming EFI success');
+          await page.locator('button[data-key="apply_zen_db"]').click();
+          afterApply.driver.presetRequest=9;
           await page.locator('.f1-performance-status').click();
           await page.evaluate(model=>window.F1ConsoleRender(model),afterApply);
           assert.equal(await page.locator('input[data-key="stage_family"][value="zen_db"]').isChecked(),true,
@@ -626,6 +641,27 @@ async function checkBatteryPixels(gauge) {
         }
         if (i===5) {
           assert.match(await page.locator('#detailContent').innerText(),/Sample NVMe/);
+          const manager=page.getByRole('region',{name:'通知助手'});
+          await manager.getByRole('button',{name:'重新安装'}).click();
+          await manager.getByRole('button',{name:'卸载'}).click();
+          assert.deepEqual(await page.evaluate(()=>window.f1TestSent.slice(-2)),[{key:'notice_install',value:0},{key:'notice_remove',value:0}]);
+          await page.evaluate(model=>window.F1ConsoleRender({...model,notifications:{text:'正在安装',installTitle:'安装',canInstall:false,canRemove:false}}),fixture);
+          assert.equal(await manager.getByRole('button',{name:'安装',exact:true}).isDisabled(),true);
+          assert.equal(await manager.getByRole('button',{name:'卸载'}).isDisabled(),true);
+          await page.locator('#primaryNav [data-route="diagnostics"]').click();
+          assert.equal(await page.locator('[data-diagnostic="diag_copy"]').isDisabled(),true);
+          assert.equal(await page.evaluate(()=>window.f1TestSent.some(x=>x.key.startsWith('diag_'))),false);
+          for(const key of ['diag_status','diag_route','diag_f4','diag_f5','diag_pad']){
+            await page.locator(`[data-diagnostic="${key}"]`).click();
+            assert.deepEqual(await page.evaluate(()=>window.f1TestSent.at(-1)),{key,value:0});
+          }
+          await page.evaluate(()=>window.F1ConsoleDiagnostics({busy:true,status:'正在检查',text:'现在短按一次 Fn+F5\n<test-report>'}));
+          assert.match(await page.locator('#diagnosticReport').innerText(),/<test-report>/);
+          assert.equal(await page.locator('test-report').count(),0);
+          assert.equal(await page.locator('[data-diagnostic="diag_status"]').isDisabled(),true);
+          await page.locator('[data-diagnostic="diag_copy"]').click();await page.locator('[data-diagnostic="diag_stop"]').click();
+          assert.deepEqual(await page.evaluate(()=>window.f1TestSent.slice(-2).map(x=>x.key)),['diag_copy','diag_stop']);
+          assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
           await page.locator('#primaryNav [data-route="system_monitor"]').click();
           assert.match(await page.locator('#detailContent').innerText(),/33(?:\.0)?\s*GB/i);
           assert.match(await page.locator('.f1-oem-monitor').innerText(),/CPU 风扇[\s\S]*0% \/ 1200 RPM/);

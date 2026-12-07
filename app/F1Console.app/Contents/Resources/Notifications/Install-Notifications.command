@@ -13,12 +13,13 @@ domain="gui/$(id -u)"
 dir="$HOME/Library/Application Support/F1Profile-Notice2"
 agents="$HOME/Library/LaunchAgents"
 plist="$agents/$label.plist"
+mode=${1:-install}
 if [[ ${1:-install} != --status ]]; then
     launchctl print "$domain" >/dev/null 2>&1 || { echo "当前终端没有可用的 $domain 图形登录会话。"; exit 1; }
 fi
 prepare_smoke() {
     ticket=$(uuidgen) || return 1
-    printf '%s\n' "$ticket" > "$staging/request" || return 1
+    if [[ $mode == install ]]; then printf '%s\n' "$ticket"; else printf 'quiet %s\n' "$ticket"; fi > "$staging/request" || return 1
     mv -f "$staging/request" "$dir/notice-request"
 }
 smoke() {
@@ -76,6 +77,16 @@ capture() {
         local modes
         modes=$(field "$rows" F1ModeKeys)
         printf 'Fn+F5 固件计数=%s（收到按键，不代表已切档）\n' "${modes:-未发布}"
+        local preset_ms
+        preset_ms=$(numeric_field "$rows" F1ConsolePresetWorkMs || :)
+        printf '最近 App 切档驱动耗时(ms)=%s（含 EC 与 EFI，不含 App 授权和界面刷新）\n' "${preset_ms:-未发布}"
+        local ec_ms efi_ms
+        ec_ms=$(numeric_field "$rows" F1ConsolePresetEcMs || :)
+        efi_ms=$(numeric_field "$rows" F1ConsolePresetEfiMs || :)
+        printf '最近 App 请求 #%s：EC 切档与核对=%s ms；EFI 同步=%s ms\n' "$(numeric_field "$rows" F1ConsolePresetRequest || :)" "${ec_ms:-未发布}" "${efi_ms:-未发布}"
+        local breakdown
+        breakdown=$(field "$rows" F1ConsolePresetEcBreakdown)
+        if [[ -n $breakdown ]]; then printf 'EC 调用（次数/毫秒）：%s\n' "$breakdown"; fi
     fi
 }
 print_readbacks() {
@@ -293,7 +304,57 @@ diagnose() {
     echo "历史助手处理记录（不代表屏幕实际显示）：${line:-无}"
     echo "历史助手读取与显示方式记录：$(cat "$dir/notice-path" 2>/dev/null || :)"
 }
-case "${1:-install}" in
+valid_build() {
+    [[ $1 =~ ^build-[A-Za-z0-9]{6}$ && ! -L "$dir/$1" && -O "$dir/$1" ]] || return 1
+    local app="$dir/$1/F1 Modes.app"
+    [[ -d "$app" && ! -L "$app" && -O "$app" ]] &&
+        [[ $(plutil -extract CFBundleIdentifier raw -o - "$app/Contents/Info.plist") == "$label" ]] &&
+        codesign --verify --strict "$app"
+}
+payload_id() {
+    local digest
+    digest=$(shasum -a 256 < "$TOOLS_DIR/Notify.js") || return 1
+    printf '1:%s\n' "${digest%% *}"
+}
+matches_payload() {
+    valid_build "$1" && [[ $(cat "$dir/$1/source-id" 2>/dev/null) == "$payload" ]]
+}
+safe_dirs() {
+    [[ ! -L "$dir" && ! -L "$agents" && ! -L "$plist" ]] &&
+        [[ ! -e "$dir" || ( -d "$dir" && -O "$dir" ) ]] &&
+        [[ ! -e "$agents" || ( -d "$agents" && -O "$agents" ) ]]
+}
+# Serialize App and CLI mutations. The OS releases the lock even on interruption.
+case "$mode" in
+    --uninstall|install|--app-install|--app-reinstall)
+        if [[ ${2:-} != locked ]]; then
+            safe_dirs || exit 1
+            mkdir -p "$dir"
+            exec /usr/bin/perl -MFcntl=:DEFAULT,:flock,F_SETFD -e '
+                sysopen(my $lock, shift, O_RDWR|O_CREAT|O_NOFOLLOW, 0600) or die $!;
+                flock($lock, LOCK_EX) and fcntl($lock, F_SETFD, 0) or die $!;
+                exec "/bin/bash", "--", @ARGV or die $!;
+            ' "$dir/.manage-lock" "$TOOLS_DIR/Install-Notifications.command" "$mode" locked
+        fi;;
+esac
+case "$mode" in
+    --app-state)
+        # Exit status is the fixed, read-only protocol consumed by the App.
+        safe_dirs || exit 1
+        [[ ! -d "$dir/auto-disabled" ]] || exit 12
+        if [[ ! -f "$plist" && ! -e "$dir/installed-08" && ! -f "$agents/$legacy.plist" ]] &&
+           ! launchctl print "$domain/$label" >/dev/null 2>&1 &&
+           ! launchctl print "$domain/$legacy" >/dev/null 2>&1; then exit 10; fi
+        payload=$(payload_id)
+        build=$(cat "$dir/installed-08" 2>/dev/null || :)
+        matches_payload "$build" || exit 11
+        bundle="$dir/$build/F1 Modes.app"
+        exe=$(plutil -extract CFBundleExecutable raw -o - "$bundle/Contents/Info.plist") || exit 11
+        [[ -n $exe && $exe != */* && -x "$bundle/Contents/MacOS/$exe" && -f "$plist" &&
+           $(plutil -extract ProgramArguments.0 raw -o - "$plist") == "$bundle/Contents/MacOS/$exe" ]] || exit 11
+        service=$(launchctl print "$domain/$label" 2>/dev/null) || exit 11
+        grep -Eq '^[[:space:]]*state = running[[:space:]]*$' <<< "$service" || exit 11
+        exit 0;;
     --status) status_report; exit 0;;
     --check-pad)
         rows=$(snapshot); before=$(field "$rows" F1PadNotice)
@@ -311,16 +372,32 @@ case "${1:-install}" in
         esac
         exit 0;;
     --uninstall)
-        launchctl bootout "$domain/$label" 2>/dev/null || :
+        safe_dirs || exit 1
+        mkdir -p "$dir"
+        if launchctl print "$domain/$label" >/dev/null 2>&1; then launchctl bootout "$domain/$label"; fi
         rm -f "$plist"
-        echo "已关闭新版登录提示。可在访达删除 ${dir}；切档驱动不受影响。"
+        mkdir -p "$dir/auto-disabled"
+        for location in "$dir"/build-??????; do
+            if valid_build "${location##*/}"; then
+                rm -rf "$location/F1 Modes.app"
+                rm -f "$location/source-id"
+                rmdir "$location" 2>/dev/null || :
+            fi
+        done
+        rm -f "$dir/installed-08" "$dir/notice-request"
+        echo '已卸载当前用户的通知助手；切档驱动不受影响。'
         exit 0;;
     --check) diagnose; exit 0;;
     --check-fan) diagnose F4; exit 0;;
-    install) ;;
+    install|--app-install|--app-reinstall) ;;
     *) exit 2;;
 esac
-echo '提示版 06：玻璃浮层、触控板、强冷与性能切档；普通用户安装。'
+safe_dirs || exit 1
+if [[ $mode == --app-install ]]; then
+    rc=0; /bin/bash "$TOOLS_DIR/Install-Notifications.command" --app-state || rc=$?
+    case $rc in 0|12) exit "$rc";; 10|11) ;; *) exit 1;; esac
+fi
+payload=$(payload_id)
 mkdir -p "$dir" "$agents"
 [[ ! -L "$dir" && -O "$dir" && -w "$dir" && -w "$agents" ]] || {
     echo '新提示目录或 LaunchAgents 不可写；没有卸载旧服务。请检查下方权限，不要用 sudo。'
@@ -338,32 +415,24 @@ upsert() {
     if plutil -type "$1" "$info" >/dev/null 2>&1; then op=-replace; fi
     plutil "$op" "$1" "$2" "$3" "$info"
 }
-valid_build() {
-    [[ $1 =~ ^build-[A-Za-z0-9]{6}$ && ! -L "$dir/$1" && -O "$dir/$1" ]] || return 1
-    local app="$dir/$1/F1 Modes.app"
-    [[ -d "$app" && ! -L "$app" && -O "$app" ]] &&
-        [[ $(plutil -extract CFBundleIdentifier raw -o - "$app/Contents/Info.plist") == "$label" ]] &&
-        codesign --verify --strict "$app"
-}
-build=$(cat "$dir/installed-07" 2>/dev/null || :)
-if ! valid_build "$build"; then
+build=$(cat "$dir/installed-08" 2>/dev/null || :)
+if [[ $mode == --app-reinstall ]] || ! matches_payload "$build"; then
     location=$(mktemp -d "$dir/build-XXXXXX")
     build=${location##*/}
     bundle="$location/F1 Modes.app"
     info="$bundle/Contents/Info.plist"
-    # Compile at the final path. No signed bundle is ever renamed or deleted.
+    # Keep the signed bundle at its final location during upgrades.
     osacompile -s -l JavaScript -o "$bundle" "$TOOLS_DIR/Notify.js"
     upsert CFBundleIdentifier -string "$label"
     upsert LSUIElement -bool YES
     codesign --force --sign - "$bundle"
     valid_build "$build"
+    printf '%s\n' "$payload" > "$location/source-id"
 fi
 bundle="$dir/$build/F1 Modes.app"
 info="$bundle/Contents/Info.plist"
 exe=$(plutil -extract CFBundleExecutable raw -o - "$info")
 [[ -n $exe && $exe != */* && -x "$bundle/Contents/MacOS/$exe" ]]
-printf '%s\n' "$build" > "$staging/build"
-mv -f "$staging/build" "$dir/installed-07"
 job="$staging/$label.plist"
 plutil -create xml1 "$job"
 plutil -insert Label -string "$label" "$job"
@@ -378,14 +447,11 @@ install -m 0644 "$job" "$newplist"
 if [[ -f "$plist" ]]; then cp "$plist" "$staging/previous.plist"; fi
 loaded=no; changed=no
 if launchctl print "$domain/$label" >/dev/null 2>&1; then loaded=yes; fi
-if ! cmp -s "$job" "$plist"; then
-    mv -f "$newplist" "$plist"
-    changed=yes
-fi
+if ! cmp -s "$job" "$plist"; then changed=yes; fi
 if [[ $loaded == no || $changed == yes ]]; then
     if [[ $loaded == yes ]]; then launchctl bootout "$domain/$label"; fi
-    prepare_smoke
-    if ! { launchctl enable "$domain/$label" && launchctl bootstrap "$domain" "$plist"; }; then
+    if ! { { [[ $changed == no ]] || mv -f "$newplist" "$plist"; } &&
+           prepare_smoke && launchctl enable "$domain/$label" && launchctl bootstrap "$domain" "$plist"; }; then
         if [[ $changed == yes ]]; then
             if [[ -f "$staging/previous.plist" ]]; then mv -f "$staging/previous.plist" "$plist"; else rm -f "$plist"; fi
         fi
@@ -406,5 +472,18 @@ if smoke; then
             fi
         else echo '旧版登录项未能停用；不需要删除旧 App。'; fi
     fi
-else echo '尚未确认新助手能发出通知；旧服务保持原状。'; fi
+else
+    echo '尚未确认新助手能发出通知；旧服务保持原状。'
+    if [[ $mode != install ]]; then
+        launchctl bootout "$domain/$label" || :
+        if [[ -f "$staging/previous.plist" ]]; then
+            mv -f "$staging/previous.plist" "$plist"
+            if [[ $loaded == yes ]]; then launchctl bootstrap "$domain" "$plist" || :; fi
+        else rm -f "$plist"; fi
+        exit 1
+    fi
+fi
+printf '%s\n' "$build" > "$staging/build"
+mv -f "$staging/build" "$dir/installed-08"
+if [[ -d "$dir/auto-disabled" ]]; then rmdir "$dir/auto-disabled"; fi
 echo '自检结束。可直接双击触控板左上角；只检查触控板请运行 --check-pad。'

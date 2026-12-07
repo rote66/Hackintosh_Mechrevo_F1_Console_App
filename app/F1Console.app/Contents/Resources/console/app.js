@@ -15,7 +15,7 @@
     { title: '电池', icon: 'nav-status.png', pages: [{ id: 'battery_status', title: '电池状态' }, { id: 'battery_health', title: '电池健康' }, { id: 'typec', title: 'Type-C 模式' }] },
     { title: '显示设置', icon: 'nav-display.png', pages: [{ id: 'display', title: '显示功能' }] },
     { title: '灯光设置', icon: 'nav-backlight.png', pages: [{ id: 'backlight', title: '背光设置' }, { id: 'idle_timer', title: '闲置计时器' }] },
-    { title: '设备信息', icon: 'nav-system.png', pages: [{ id: 'system_info', title: '系统信息' }, { id: 'system_monitor', title: '系统监控' }] },
+    { title: '设备信息', icon: 'nav-system.png', pages: [{ id: 'system_info', title: '系统信息' }, { id: 'system_monitor', title: '系统监控' }, { id: 'diagnostics', title: '设备诊断' }] },
   ];
   const EFFECTS = [
     { value: 1, label: '标准' }, { value: 2, label: '多彩模式' }, { value: 3, label: '视频模式' },
@@ -55,7 +55,7 @@
   const PROFILE_APPLY_KEYS = { apply_performance: 'performance', apply_zen_db: 'zen_db' };
   const PAGE_TITLES = {
     general: '快速切换', performance: '模式选择', battery_status: '电池状态', battery_health: '电池健康', typec: 'Type-C 模式',
-    display: '显示功能', backlight: '背光设置', idle_timer: '闲置计时器', system_info: '系统信息', system_monitor: '系统监控',
+    display: '显示功能', backlight: '背光设置', idle_timer: '闲置计时器', system_info: '系统信息', system_monitor: '系统监控', diagnostics:'设备诊断',
   };
   const state = { model: {}, route: 'home', deviceInfoRequested: false, refreshSelectKey: null, rememberedPending: {}, performanceDraftFamily: null, performancePendingApply: null };
   const $ = (selector, root) => (root || document).querySelector(selector);
@@ -202,11 +202,16 @@
       state.performancePendingApply = null;
       return;
     }
-    if (request !== null && pending.requestBefore !== null && request > pending.requestBefore && supportedResult &&
-        firmwareFamily(model) === pending.family && record.value === pending.value && driver.profileEntry === 'preset') {
+    const target = pending.family === 'performance' ? pending.value : 3 + [20, 30, 40].indexOf(pending.value);
+    if (pending.requestBefore === null || request !== pending.requestBefore + 1 || driver.presetTarget !== target ||
+        record.value !== pending.value || driver.profileEntry !== 'preset') return;
+    if (supportedResult && firmwareFamily(model) === pending.family) {
       state.performanceDraftFamily = null;
-      state.performancePendingApply = null;
+    } else if (!/^ec-applied-efi-(unavailable|schema-invalid|read-failed|write-failed|unverified)$/.test(driver.presetStatus)) {
+      return;
     }
+    // EC finished even if EFI did not. Leave the draft visible for an explicit retry.
+    state.performancePendingApply = null;
   }
 
   function bridgeHandler() {
@@ -391,7 +396,7 @@
       else if (onReason === 'telemetry-unavailable' || driver.telemetryStatus === 'unavailable') blockers.push('EC 配置位或硬件状态读回不稳定');
       if (onReason === 'capability-unavailable' || !Number.isInteger(driver.usbS5PrepareOnReady)) {
         blockers.push(driver.hardwareCapabilities === 'ec:14'
-          ? '请核对此包配套的 F1Profile 0.9.18 驱动与 SSDT RVER=24/WRDY'
+          ? '请核对此包配套的 F1Profile 0.9.27 驱动与 SSDT RVER=27/WRDY'
           : '当前硬件能力未确认，无法验证配置开启的初始化路径');
       } else if (onReason === 'ready' && (!authorized || ac !== 0 || !usbUnavailable)) {
         blockers.push('当前读回与初始化就绪状态不一致，请刷新复查');
@@ -540,8 +545,30 @@
   function renderSystemInfo() {
     const system = state.model.system || {};
     const driver = state.model.driver || {};
-    return window.F1DetailMarkup.system(system, driver);
+    const notice=state.model.notifications;
+    const actions=notice?`<section class="notice-management" aria-label="通知助手"><div class="detail-system-copy"><strong>通知助手</strong><small role="status">${esc(notice.text)}</small></div><button type="button" class="text-command" data-action="notice_install" ${notice.canInstall?'':'disabled'}>${esc(notice.installTitle)}</button><button type="button" class="text-command" data-action="notice_remove" ${notice.canRemove?'':'disabled'}>卸载</button></section>`:'';
+    return actions+window.F1DetailMarkup.system(system, driver);
   }
+
+  const diagnosticGroups=[
+    ['只读检查',[['diag_status','驱动状态'],['diag_route','按键路由']]],
+    ['实体按键测试',[['diag_f5','Fn+F5 切档'],['diag_f4','Fn+F4 强冷'],['diag_pad','触控板双击']]]
+  ];
+  function renderDiagnostics(){
+    const groups=diagnosticGroups.map(([title,items])=>`<div class="diagnostic-row"><strong>${title}</strong>${items.map(([key,label])=>`<button class="text-command" type="button" data-diagnostic="${key}">${label}</button>`).join('')}</div>`).join('');
+    return `<section class="diagnostic-panel" aria-label="设备诊断">${groups}<div class="diagnostic-row"><strong role="status" id="diagnosticStatus"></strong><button class="text-command" type="button" data-diagnostic="diag_stop">停止</button><button class="text-command" type="button" data-diagnostic="diag_copy">复制报告</button></div><pre id="diagnosticReport" aria-label="诊断报告" tabindex="0"></pre></section>`;
+  }
+  function syncDiagnostics(){
+    const d=state.model.diagnostics||{},out=$('#diagnosticReport');if(!out)return;
+    $('#diagnosticStatus').textContent=d.status||'未运行';
+    $$('.diagnostic-panel button').forEach(b=>{const k=b.dataset.diagnostic;b.disabled=k==='diag_copy'?!d.text:k==='diag_stop'?!d.busy:!state.model.diagnostics||!!d.busy;});
+    const text=d.text||'';
+    if(out.textContent!==text){
+      const atEnd=out.scrollHeight-out.scrollTop-out.clientHeight<4;
+      out.textContent=text;if(atEnd)out.scrollTop=out.scrollHeight;
+    }
+  }
+  window.F1ConsoleDiagnostics=d=>{state.model.diagnostics=d;if(state.route==='diagnostics')syncDiagnostics();};
 
   function renderSystemMonitor() {
     const system = state.model.system || {};
@@ -559,11 +586,12 @@
   const RENDERERS = {
     general: renderGeneral, performance: renderPerformance, battery_status: renderBatteryStatus, battery_health: renderBatteryHealth,
     typec: renderTypeC, display: renderDisplay, backlight: renderBacklight, idle_timer: renderIdleTimer,
-    system_info: renderSystemInfo, system_monitor: renderSystemMonitor,
+    system_info: renderSystemInfo, system_monitor: renderSystemMonitor, diagnostics:renderDiagnostics,
   };
 
   function renderDetail() {
     const content = $('#detailContent');
+    if(state.route==='diagnostics' && $('#diagnosticReport')){syncDiagnostics();return;}
     const oldDetails = $$('details[data-state-key]', content);
     const openDetails = new Set(oldDetails.filter(detail => detail.open).map(detail => detail.dataset.stateKey));
     const active = document.activeElement;
@@ -571,6 +599,7 @@
       ? active.dataset.focusKey : null;
     $('#detailTitle').textContent = PAGE_TITLES[state.route] || '';
     content.innerHTML = RENDERERS[state.route]();
+    if(state.route==='diagnostics')syncDiagnostics();
     $$('details[data-state-key]', content).forEach(detail => { detail.open = openDetails.has(detail.dataset.stateKey); });
     const usbToggle = $('#detailContent input[data-key="usb_s5"]');
     if (usbToggle && modelSetting('usb_s5').value === null && modelSetting('usb_s5').configured === 1) {
@@ -613,7 +642,7 @@
     const kind = atPath(state.model, 'status.kind');
     showStatus(message || '等待设备连接', kind || 'info');
     const authorization = atPath(state.model, 'driver.authorization.state');
-    $('#reauthorizeButton').hidden = authorization !== 'denied' && authorization !== 'expired';
+    $('#reauthorizeButton').hidden = authorization !== 'denied';
     syncPerformanceStageRadios();
     syncPerformanceApplyButtons();
   }
@@ -628,6 +657,15 @@
   document.addEventListener('click', event => {
     const button = event.target.closest('button');
     if (!button) return;
+    if(button.dataset.diagnostic){
+      const handler=bridgeHandler();if(!button.disabled&&handler)handler.postMessage({key:button.dataset.diagnostic,value:0});
+      return;
+    }
+    if (['notice_install','notice_remove'].includes(button.dataset.action)) {
+      const handler=bridgeHandler();
+      if (!button.disabled && handler) handler.postMessage({key:button.dataset.action,value:0});
+      return;
+    }
     if (button.dataset.route) { navigate(button.dataset.route); return; }
     if (button.dataset.action === 'restore-display') {
       send('display_reset', 0);

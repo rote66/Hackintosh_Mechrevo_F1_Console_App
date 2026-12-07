@@ -6,7 +6,8 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
 tools_dir="$t/F1 Tools/Tools"
 mkdir -p "$tools_dir"
-cp "$root/Tools/Install-Notifications.command" "$root/Tools/Notify.js" "$tools_dir/"
+resources="$root/app/F1Console.app/Contents/Resources/Notifications"
+cp "$resources/Install-Notifications.command" "$resources/Notify.js" "$tools_dir/"
 export tools_dir
 script="$tools_dir/Install-Notifications.command"
 if [[ -n ${TEST_BASH:-} ]]; then
@@ -21,6 +22,10 @@ if SUDO_USER=example bash "$script" >"$t/refused" 2>&1; then exit 1; fi
 grep -q '不要用 sudo' "$t/refused"; [[ ! -e "$HOME/Library" ]]
 if (( EUID==0 )); then echo 'Run tests as an ordinary user' >&2; exit 1; fi
 unset SUDO_USER
+if ! command -v shasum >/dev/null; then
+    shasum() { [[ "$*" == '-a 256' ]] && sha256sum; }
+    export -f shasum
+fi
 export uid_expected="$(id -u)" result_mode=changed
 export legacy=local.mechrevo.f1profile.notice
 legacyapp="$HOME/Library/Application Support/F1Profile/F1 Modes.app"
@@ -57,6 +62,7 @@ plutil() {
         -type:*) return 1;;
         -extract:CFBundleExecutable) echo applet;;
         -extract:CFBundleIdentifier) cat "${!#}";;
+        -extract:ProgramArguments.0) cat "${!#}";;
         -insert:CFBundleIdentifier) echo "$4" > "${!#}";;
         -create:xml1) touch "$3";;
         -insert:ProgramArguments.0) echo "$4" > "${!#}";;
@@ -78,8 +84,8 @@ launchctl() {
         bootstrap)
             if [[ -e "$HOME/fail-next" ]]; then rm "$HOME/fail-next"; return 1; fi
             touch "$HOME/loaded"
-            if [[ ! -e "$HOME/no-ack" ]]; then printf '%s sent' "$(cat "$appdir/notice-request")" >"$appdir/notice-ack"; fi;;
-        kickstart) printf '%s sent' "$(cat "$appdir/notice-request")" >"$appdir/notice-ack";;
+            if [[ -f "$appdir/notice-request" && ! -e "$HOME/no-ack" ]]; then printf '%s sent' "$(sed 's/^quiet //' "$appdir/notice-request")" >"$appdir/notice-ack"; fi;;
+        kickstart) printf '%s sent' "$(sed 's/^quiet //' "$appdir/notice-request")" >"$appdir/notice-ack";;
         print)
             if [[ $2 != "gui/$uid_expected" ]]; then [[ -f "$HOME/loaded" ]] || return 1; fi
             echo 'state = running';;
@@ -115,6 +121,8 @@ ioreg() {
     printf '"F1FanBoost" = "%s"\n"F1FanKeys" = "%s"\n"F1WmiEvents" = "%s"\n"F1LastWmi" = "%s"\n' "$fan" "$keycount" "$wmicount" "$lastwmi"
     if [[ -n ${mode_count:-} ]]; then printf '"F1ModeKeys" = %s\n' "$mode_count"; fi
     printf '"F1ConsoleVersion" = 1\n"F1ConsoleCapabilities" = "console-v1"\n"F1ConsoleHardwareCapabilities" = "ec:15"\n"F1ConsolePerformance" = 2\n"F1ConsolePresetRequest" = 4\n"F1ConsolePresetTarget" = 2\n"F1ConsolePresetStatus" = "applied"\n"F1InitialA" = "captured-A"\n"F1Armed" = "no"\n'
+    printf '"F1ConsolePresetWorkMs" = 4127\n"F1ConsolePresetEcMs" = 4104\n"F1ConsolePresetEfiMs" = 23\n'
+    printf '"F1ConsolePresetEcBreakdown" = "CTXT:10/1000 MARK:6/1800 CCTX:29/360 SCAS:26/240"\n'
     if [[ -n $hotkey_seq ]]; then
         printf '"F1ConsoleHotkeyFirmwareSyncSequence" = %s\n' "$hotkey_seq"
         [[ -z $hotkey_target ]] || printf '"F1ConsoleHotkeyFirmwareSyncTarget" = %s\n' "$hotkey_target"
@@ -139,6 +147,8 @@ grep -q '控制台 ABI=1' "$t/status"
 grep -q '硬件能力=ec:15' "$t/status"
 no_gui=yes result_mode=unchanged caps=resident-v3 mode_count=3 bash "$script" --status >"$t/status-f5"
 grep -q 'Fn+F5 固件计数=3（收到按键，不代表已切档）' "$t/status-f5"
+grep -q '最近 App 请求 #4：EC 切档与核对=4104 ms；EFI 同步=23 ms' "$t/status-f5"
+grep -q 'EC 调用（次数/毫秒）：CTXT:10/1000 MARK:6/1800 CCTX:29/360 SCAS:26/240' "$t/status-f5"
 rm -f "$HOME/reads"
 no_gui=yes cold_start=1 caps=resident-v2 bash "$script" --status >"$t/status-cold"
 grep -q 'F1ConsoleColdStart" = 1' "$t/status-cold"
@@ -183,7 +193,7 @@ grep -q '助手已收到自检' "$t/result"
 bash "$script" --check >"$t/f5"; grep -q '本次 EC 切档已读回确认' "$t/f5"
 [[ ! -e "$HOME/legacy-loaded" && -f "$HOME/legacy-disabled" ]]
 [[ $(cat "$legacyapp/original") == 'old application' && $(cat "$agents/$legacy.plist") == 'old plist' && ! -e "$HOME/unsafe" ]]
-[[ $(wc -l < "$HOME/compilations") -eq 1 ]]
+[[ $(wc -l < "$HOME/compilations") -eq 2 ]] # Failed bootstrap was never marked installed.
 [[ ! -e "$appdir/notice-request" ]]
 result_mode=fault bash "$script" --check >"$t/fault"
 grep -q '驱动已报故障' "$t/fault"; ! grep -q '现在短按' "$t/fault"
@@ -220,16 +230,16 @@ supply='Battery Power' caps=resident-v1 bash "$script" --check >"$t/old-dc"
 caps=resident-v2 bash "$script" --check-fan >"$t/old-fan"
 grep -q '没有 Fn+F4 强冷功能' "$t/old-fan"
 ! grep -q '现在短按' "$t/old-fan"
-mv "$appdir/installed-07" "$appdir/installed-06"
-previous_build=$(cat "$appdir/installed-06")
+mv "$appdir/installed-08" "$appdir/installed-07"
+previous_build=$(cat "$appdir/installed-07")
 rm -f "$HOME/reads"
 result_mode=fan supply='Battery Power' caps=resident-v3 bash "$script" >"$t/upgrade"
-upgraded_build=$(cat "$appdir/installed-07")
-[[ $(wc -l < "$HOME/compilations") -eq 2 && $previous_build != "$upgraded_build" && $(cat "$appdir/installed-06") == "$previous_build" ]]
+upgraded_build=$(cat "$appdir/installed-08")
+[[ $(wc -l < "$HOME/compilations") -eq 3 && $previous_build != "$upgraded_build" && $(cat "$appdir/installed-07") == "$previous_build" ]]
 ! grep -q '现在短按' "$t/upgrade"
 rm -f "$HOME/reads"
 result_mode=fan supply='Battery Power' caps=resident-v3 bash "$script" >"$t/reused"
-[[ $(wc -l < "$HOME/compilations") -eq 2 && $(cat "$appdir/installed-07") == "$upgraded_build" ]]
+[[ $(wc -l < "$HOME/compilations") -eq 3 && $(cat "$appdir/installed-08") == "$upgraded_build" ]]
 result_mode=fan supply='Battery Power' caps=resident-v3 bash "$script" --check-fan >"$t/f4"
 grep -q '已确认风扇开关：on' "$t/f4"
 rm -f "$HOME/reads"
@@ -297,4 +307,36 @@ pad_test=yes bash "$script" --check-pad >"$t/pad"; grep -q '驱动已确认输�
 rmdir "$HOME/Desktop"
 bash "$script" --check >"$t/no-desktop"
 [[ ! -e "$HOME/Desktop" ]]
+expect_state() {
+    local rc=0
+    bash "$script" --app-state || rc=$?
+    [[ $rc == "$1" ]]
+}
+expect_state 0
+printf '\n// new helper\n' >> "$tools_dir/Notify.js"
+expect_state 11
+touch "$HOME/no-ack"
+if bash "$script" --app-install; then exit 1; fi
+[[ $(cat "$appdir/installed-08") == "$upgraded_build" && -f "$HOME/loaded" ]]
+grep -Fq "$upgraded_build/" "$agents/${legacy}2.plist"
+rm "$HOME/no-ack"
+bash "$script" --app-install
+expect_state 0
+current_build=$(cat "$appdir/installed-08")
+[[ $current_build != "$upgraded_build" ]]
+rm "$HOME/loaded"
+expect_state 11
+bash "$script" --app-install
+expect_state 0
+[[ $(cat "$appdir/installed-08") == "$current_build" ]]
+bash "$script" --app-reinstall
+[[ $(cat "$appdir/installed-08") != "$current_build" ]]
+bash "$script" --uninstall
+expect_state 12
+[[ ! -f "$HOME/loaded" && ! -e "$agents/${legacy}2.plist" && ! -e "$appdir/$current_build/F1 Modes.app" ]]
+rc=0; bash "$script" --app-install || rc=$?; [[ $rc == 12 && ! -f "$HOME/loaded" ]]
+mkdir -p "$HOME/fresh"
+(export HOME="$HOME/fresh"; expect_state 10; [[ ! -e "$HOME/Library" ]])
+bash "$script" --app-reinstall
+expect_state 0
 echo 'PASS: ordinary-user install, upgrade, rollback, F4/F5 diagnostics on battery, no duplicate builds or desktop reports'

@@ -10,11 +10,11 @@ import zipfile
 from pathlib import Path
 
 
-TOOLS = (
-    "Check-Key-Route.command",
-    "Check-Console-Status.command",
-    "Install-Notifications.command",
-    "Notify.js",
+APP_TOOLS = (
+    "Diagnostics/Check-Key-Route.command",
+    "Diagnostics/Check-Console-Status.command",
+    "Notifications/Install-Notifications.command",
+    "Notifications/Notify.js",
 )
 KEXT_FILES = (
     "Contents/Info.plist",
@@ -47,13 +47,6 @@ def add_file(files, source, archive_name):
     if archive_name in files:
         raise SystemExit(f"duplicate archive path: {archive_name}")
     files[archive_name] = source
-
-
-def find_tool(root, name):
-    candidate = root / "Tools" / name
-    if candidate.is_file():
-        return candidate
-    raise SystemExit(f"missing required tool source: Tools/{name}")
 
 
 def validate_aml(path, expected_table_id):
@@ -132,9 +125,6 @@ def collect_files(root, build_root, variant):
     for relative in KEXT_FILES:
         add_file(files, kext_root / relative, f"EFI/OC/Kexts/F1Profile.kext/{relative}")
 
-    for name in TOOLS:
-        add_file(files, find_tool(root, name), f"EFI/OC/Tools/{name}")
-
     if not (root / "README.md").is_file():
         raise SystemExit("missing required document: README.md")
     add_file(files, root / "README.md", "README.md")
@@ -148,6 +138,9 @@ def collect_files(root, build_root, variant):
             add_file(files, source, "app/F1Console.app/" + source.relative_to(app).as_posix())
     if "app/F1Console.app/Contents/MacOS/F1Console" not in files:
         raise SystemExit("app bundle is missing Contents/MacOS/F1Console")
+    for tool in APP_TOOLS:
+        if "app/F1Console.app/Contents/Resources/" + tool not in files:
+            raise SystemExit(f"app bundle is missing required resource: {tool}")
 
     output_name = f"F1Console-{app_version}-macOS.zip"
     if variant == "rescue-f12":

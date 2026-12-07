@@ -55,6 +55,12 @@
 .detail-typec-choice:focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; }
 
 .detail-system { display: flex; min-width: 0; flex-direction: column; gap: 11px; }
+.notice-management { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px 3px; margin-bottom: 12px; border-bottom: 1px solid var(--line-soft); }
+.notice-management .detail-system-copy { flex: 1 1 150px; }
+.diagnostic-panel { display: grid; gap: 10px; min-width: 0; }
+.diagnostic-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 6px 0; border-bottom: 1px solid var(--line-soft); }
+.diagnostic-row strong { margin-right: auto; font-size: 14px; }
+#diagnosticReport { margin: 0; padding: 10px; height: 235px; min-width: 0; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.55 Menlo, monospace; border: 1px solid var(--line-soft); user-select: text; }
 .detail-system-metrics { display: grid; gap: 0; margin: 0; padding: 0; list-style: none; }
 .detail-system-row { display: flex; min-width: 0; align-items: flex-start; gap: 10px; padding: 10px 3px; border-bottom: 1px solid var(--line-soft); }
 .detail-system-row:first-child { padding-top: 1px; }
