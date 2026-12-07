@@ -1,6 +1,6 @@
 /build/
 /archive/
-/dist/local-original/
+/dist/
 /build-rescue-f12/
 __pycache__/
 .DS_Store
