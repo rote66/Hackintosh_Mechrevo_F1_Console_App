@@ -23,6 +23,24 @@ struct Context {
     }
 };
 static_assert(sizeof(Context)==60, "CTXT wire layout");
+struct SwitchSnapshot {
+    Byte raw[60];
+    bool matches(const Context &v) const {
+        // F1OC includes F10 between the two halves; CTXT's image omits it.
+        for (unsigned i=0;i<sizeof(v.image.b);++i)
+            if (raw[i+(i>=19)]!=v.image.b[i]) return false;
+        return raw[51]==v.gate && raw[52]==v.protect && raw[53]==v.ram;
+    }
+};
+struct SwitchWitness {
+    Byte b[8];
+    bool matches(const Context &v) const {
+        const Byte expect[]={v.image.b[0],v.cap,v.image.b[1],v.image.b[2],
+            v.image.b[2],0,v.image.b[49],0};
+        for (unsigned i=0;i<sizeof(b);++i) if (b[i]!=expect[i]) return false;
+        return true;
+    }
+};
 inline bool blankColdImage(const Image &image) {
     if (image.b[0]!=0 && image.b[0]!=0x80 && image.b[0]!=0xa0) return false;
     for (unsigned i=3;i<sizeof(image.b);++i) if (image.b[i]) return false;
@@ -30,6 +48,10 @@ inline bool blankColdImage(const Image &image) {
 }
 struct Markers {
     Byte b[12];
+    bool operator==(const Markers &other) const {
+        for (unsigned i=0;i<sizeof(b);++i) if (b[i]!=other.b[i]) return false;
+        return true;
+    }
     bool matches(const Context &v) const {
         const Byte expect[]={v.board,v.image.b[0],v.image.b[1],v.image.b[2],v.image.b[3],v.image.b[49]};
         for (unsigned i=0;i<sizeof(expect);++i)
@@ -120,8 +142,8 @@ struct Tables {
 
 enum class FanProtectionRecovery { attempted, verified, refused, readbackFailed };
 
-// Only an observed original, the last confirmed image, or the result of the single
-// last attempted CAS is ours. Never roll over an unaccounted firmware change.
+// Recovery compares live state with the journal, including either outcome of
+// the last attempted byte. A completed OEM write is not a hardware readback.
 template<class P> class Resident;
 template<class P> class Session {
     friend class Resident<P>;
@@ -166,17 +188,126 @@ template<class P> class Session {
     bool verifiedMarks(const Context &v,const char *tag) {
         return a0BlankContext(v)?p.a0Marks(v,tag):p.marks(v,tag);
     }
-    bool prove(const char *tag) {
+    void settle(unsigned long long end) {
+        const auto now=p.ms();
+        const auto elapsed=now>=end?now-end:0;
+        if (elapsed<120) p.delay(static_cast<unsigned>(120-elapsed));
+    }
+    bool pairedProof(Context &out,const char *tag,bool ordinarySwitch=false) {
+        const bool ordinary=ordinarySwitch && !borrowed && !cleanup && !pending && shadow.gate==1 && !shadow.protect;
+        const bool known=ordinary && shadow.ram==4 && t.borrowedMode(shadow)!=Mode::unknown;
+        Image base=shadow.image;
+        base.b[0]&=0xbf;
+        // Empty A0 has its own strict admission; do not relax it or a borrowed origin.
+        const bool plainBlank=ordinary && !shadow.ram && (base==t.empty00 || base==t.empty80);
+        Markers a{},b{};
+        if (plainBlank || known) {
+            SwitchSnapshot live{};
+            if (p.switchSnapshot(live)) {
+                if (!live.matches(shadow)) { p.save(tag,nullptr); p.saveMarks(tag,nullptr); return false; }
+                if (!live.raw[19]) {
+                    // Live F1OC is the first complete image; the closing CTXT adds
+                    // the independent gate/RAM pairs and current firmware supply.
+                    const auto end=p.ms();
+                    SwitchWitness w{};
+                    const bool witnessed=known?p.readSwitchWitness(w,tag):p.readMark(a,tag);
+                    if (witnessed) {
+                        settle(end);
+                        const bool read=p.read(out);
+                        p.save(tag,read?&out:nullptr);
+                        const bool ok=read && shadow.matches(out) && (known?w.matches(out):a.fullMatches(out)) &&
+                            p.profileOwner(out.ac,false,(out.image.b[0]&0x40)!=0);
+                        if (known) p.saveSwitchWitness(tag,ok?&w:nullptr);
+                        else p.saveMarks(tag,ok?&a:nullptr);
+                        return ok;
+                    }
+                    if (plainBlank) { p.save(tag,nullptr); p.saveMarks(tag,nullptr); return false; }
+                }
+            }
+        }
+        // Unknown F10, unavailable optional methods, and guarded paths retain two
+        // complete CTXTs and two MARKs. A contradictory sample never falls back.
+        Context first{};
+        const bool firstRead=p.read(first);
+        const auto firstEnd=p.ms();
+        const bool gotFirst=firstRead && p.readMark(a,tag);
+        const auto markEnd=p.ms();
+        settle(firstEnd);
+        const bool gotLast=p.read(out);
+        p.save(tag,gotLast?&out:nullptr);
+        if (gotFirst && gotLast) settle(markEnd);
+        const bool sameMarks=gotFirst && gotLast && p.readMark(b,tag) && a==b;
+        p.saveMarks(tag,sameMarks?&b:nullptr);
+        return sameMarks && first.matches(out) &&
+            ((known || plainBlank || borrowed || a0BlankContext(out))?b.fullMatches(out):b.matches(out)) &&
+            (!(known || plainBlank) || p.profileOwner(out.ac,false,(out.image.b[0]&0x40)!=0));
+    }
+    bool prove(const char *tag,bool ordinarySwitch=false) {
         Context x{};
-        if (!two(x,nullptr,tag) || !shadow.matches(x)) return false;
-        if (!borrowed) return verifiedMarks(x,tag);
-        return markPair(x,tag) && p.borrowedCheck();
+        return pairedProof(x,tag,ordinarySwitch) && shadow.matches(x) && (!borrowed || p.borrowedCheck());
     }
     bool markPair(const Context &x,const char *tag) {
         // The port samples MARK twice and checks both complete replies.
         return p.borrowedMarks(x,tag);
     }
-    bool change(unsigned i,Byte dest) {
+    bool oemReady() const {
+        return !pending && !cleanup && shadow.ram==4 && t.borrowedMode(shadow)!=Mode::unknown;
+    }
+    static unsigned oemIndex(unsigned step) {
+        if (!step) return 0;
+        if (step>45) return step==46?18:step==47?49:step-47;
+        const unsigned row=(step-1)/3, col=(step-1)%3;
+        return (col==0?3:col==1?19:34)+row;
+    }
+    bool oemSelect(Mode m) {
+        unsigned id;
+        switch (m) {
+        case Mode::perfLow:id=0;break; case Mode::perfMed:id=1;break;
+        case Mode::gaming: case Mode::perfHigh:id=2;break; case Mode::zen20:id=3;break;
+        case Mode::office: case Mode::zen30:id=4;break; case Mode::zen40:id=5;break;
+        default:return false;
+        }
+        if (!oemReady() || !p.power() || p.aborted()) return false;
+        Image dst=t.image(m); dst.b[0]|=shadow.image.b[0]&0x40;
+        unsigned attempted=~0u;
+        if (p.oemPreset(id,shadow.ac,shadow.image.b[0],borrowed,attempted)) {
+            shadow.image=dst;
+            return p.power() && !p.aborted();
+        }
+        // On error only: allow the exact prefix and either outcome of its
+        // last byte. Without a correlated cursor accept only either endpoint.
+        if (attempted) {
+            if (attempted<=50) {
+                for (unsigned i=0;i+1<attempted;++i)
+                    shadow.image.b[oemIndex(i)]=dst.b[oemIndex(i)];
+                possible=shadow;
+                possible.image.b[oemIndex(attempted-1)]=dst.b[oemIndex(attempted-1)];
+            } else { possible=shadow; possible.image=dst; }
+            pending=true;
+        }
+        return fail("oem-write-incomplete");
+    }
+    struct StageWitness { Markers mark{}; unsigned long long end=0; };
+    bool stageSample(Context &out,StageWitness &sample,const char *tag,const StageWitness *previous=nullptr) {
+        Context first{};
+        if (!p.read(first)) {
+            p.save(tag,nullptr); p.saveMarks(tag,nullptr);
+            return false;
+        }
+        const auto end=p.ms();
+        if (previous) settle(previous->end);
+        const bool marked=p.readMark(sample.mark,tag);
+        sample.end=p.ms();
+        settle(end);
+        const bool read=p.read(out);
+        p.save(tag,read?&out:nullptr);
+        const bool ok=read && marked && first.matches(out) && sample.mark.fullMatches(out) &&
+            (!previous || sample.mark==previous->mark);
+        p.saveMarks(tag,ok?&sample.mark:nullptr);
+        return ok;
+    }
+    bool change(unsigned i,Byte dest,const char *selectorTag="F1BorrowedSelector",
+                bool checkedSwitch=false,const StageWitness *beforeEnable=nullptr) {
         const Byte old=i==50?shadow.ram:shadow.image.b[i];
         if (old==dest) return true;
         if (!p.power() || (!cleanup && p.aborted())) return fail("power-or-cancel");
@@ -188,28 +319,49 @@ template<class P> class Session {
         if (!p.cas(i,old,dest)) return fail("compare-or-readback");
         if (borrowed && i==50) {
             Context actual{},expected=possible;
-            if (!two(actual,nullptr,"F1BorrowedSelector")) return fail("borrowed-selector-pair-unverified");
+            if (checkedSwitch && !dest) {
+                // Disabling cooling RAM changes only its control pair. Read the
+                // full image and both independent gate/RAM pairs twice.
+                if (!two(actual,nullptr,"F1BorrowedDisabled")) return fail("borrowed-selector-pair-unverified");
+            } else if (beforeEnable && dest==4) {
+                // MARK omits RAM. Its two full live samples can straddle this
+                // one checked RAM-enable CAS; CTXT must verify the NEW pair twice.
+                StageWitness after{};
+                if (!stageSample(actual,after,selectorTag,beforeEnable)) return fail("borrowed-selector-pair-unverified");
+            } else if (!pairedProof(actual,selectorTag)) return fail("borrowed-selector-pair-unverified");
             if (!dest && actual.ramHi!=0) return fail("borrowed-selector-pair-unverified");
             expected.ramHi=actual.ramHi;
-            if (!expected.matches(actual) || !p.borrowedMarks(actual,"F1BorrowedSelector"))
+            if (!expected.matches(actual))
                 return fail("borrowed-selector-pair-unverified");
             possible.ramHi=actual.ramHi;
         }
         shadow=possible; pending=false;
-        if (borrowed && (!sameCurrent() || !p.borrowedCheck())) return fail("borrowed-state-after-write");
+        // The verified CTXT already includes the complete shadow. Finish with
+        // CCHK (including F10, ownership and live supply), not another CCTX.
+        if (borrowed && i==50 && (checkedSwitch || beforeEnable))
+            return p.borrowedCheck() || fail("borrowed-state-after-write");
+        // SCAS already checked the written byte and CCHK. While staging a
+        // disabled curve the next write checks the entire shadow first; the
+        // last staged byte is checked before enabling RAM or returning.
+        if (borrowed && !(i>=3 && i<50 && !shadow.ram) &&
+            (!sameCurrent() || !p.borrowedCheck())) return fail("borrowed-state-after-write");
         return true;
     }
-    bool move(Mode m) {
-        if (m==Mode::coldStart) return restoreCold();
+    bool move(Mode m,bool provenAtEntry=false,const char *finalTag=nullptr,bool ordinarySwitch=false) {
+        if (m==Mode::coldStart) return restoreCold() && (!finalTag || prove(finalTag));
         auto dst=t.image(m);
         dst.b[0] |= shadow.image.b[0] & 0x40;
         const Byte ram=blank(m)?0:4;
-        if (!sameCurrent()) return fail("external-change");
-        if (shadow.image==dst && shadow.ram==ram) return true;
+        const bool oemRows=ordinarySwitch && provenAtEntry && !borrowed && !cleanup && !pending &&
+            ram==4 && shadow.ram==4 && t.borrowedMode(shadow)!=Mode::unknown;
+        if (!provenAtEntry && !sameCurrent()) return fail("external-change");
+        if (shadow.image==dst && shadow.ram==ram) return !finalTag || prove(finalTag);
         // Lower a known nonzero limit before changing cooling. Zero is the
         // firmware/default encoding, not a measured zero-watt limit.
         const Image &ceiling=blank(m)?t.office:dst;
-        if (borrowed && (ceiling.b[1]!=shadow.image.b[1] || ceiling.b[2]!=shadow.image.b[2]) &&
+        const bool disabledAtEntry=ordinarySwitch && provenAtEntry && !borrowed && !pending && !cleanup &&
+            !shadow.ram && ceiling.b[1]>=shadow.image.b[1] && ceiling.b[2]>=shadow.image.b[2];
+        if (borrowed && !provenAtEntry && (ceiling.b[1]!=shadow.image.b[1] || ceiling.b[2]!=shadow.image.b[2]) &&
             !prove("F1BorrowedBeforePower")) return fail("borrowed-power-boundary-unverified");
         for (unsigned i=1;i<=2;++i)
             if (ceiling.b[i]<shadow.image.b[i] && !change(i,ceiling.b[i])) return false;
@@ -217,19 +369,45 @@ template<class P> class Session {
         // without disabling and enabling the same cooling table a second time.
         Image curve=shadow.image;
         curve.b[1]=dst.b[1]; curve.b[2]=dst.b[2];
+        bool provedEnable=false;
         if (ram!=4 || shadow.ram!=4 || !(curve==dst)) {
-            if (!change(50,0)) return false;
-            if (!sameCurrent()) return fail("table-not-disabled");
+            // Restrict this to a user switch with a fresh entry proof, never
+            // sleep, recovery, a supply handoff, or an unknown starting image.
+            const bool liveSwitch=borrowed && provenAtEntry && finalTag && ram==4 && !cleanup && !pending;
+            const bool verifiedDisable=liveSwitch && shadow.ram==4;
+            if (!change(50,0,"F1BorrowedSelector",liveSwitch)) return false;
+            // A no-op disable with no intervening PL write is still the
+            // freshly verified disabled image from this same user request.
+            if (!verifiedDisable && !disabledAtEntry && !sameCurrent()) return fail("table-not-disabled");
             if (blank(m) && (!change(0,dst.b[0]) || !change(1,0) || !change(2,0))) return false;
-            for (unsigned i=3;i<50;++i) if (!change(i,dst.b[i])) return false;
+            if (oemRows) {
+                // OEM CPU row: next rising threshold, falling threshold, duty.
+                // F10 is not a profile byte; row 15 has no falling threshold.
+                for (unsigned row=0;row<16;++row)
+                    if (!change(3+row,dst.b[3+row]) ||
+                        (row<15 && !change(19+row,dst.b[19+row])) ||
+                        !change(34+row,dst.b[34+row])) return false;
+            } else for (unsigned i=3;i<50;++i) if (!change(i,dst.b[i])) return false;
             if (!change(0,dst.b[0])) return false;
-            if (!sameCurrent()) return fail("staged-image-mismatch");
-            if (borrowed && !prove("F1BorrowedCurveReady")) return fail("borrowed-curve-unverified");
-            if (!change(50,ram)) return false;
+            StageWitness staged{};
+            if (liveSwitch) {
+                Context actual{};
+                if (!stageSample(actual,staged,"F1BorrowedCurveReady") || !shadow.matches(actual) ||
+                    !p.borrowedCheck()) return fail("borrowed-curve-unverified");
+            } else if (borrowed) {
+                if (!prove("F1BorrowedCurveReady")) return fail("borrowed-curve-unverified");
+            } else if (!sameCurrent()) return fail("staged-image-mismatch");
+            provedEnable=borrowed && ram==4 && shadow.ram==0;
+            // The selector's *post-write* paired proof is also the pre-raise
+            // proof, or the final proof if there are no remaining power writes.
+            const bool lastWrite=provedEnable && dst.b[1]==shadow.image.b[1] && dst.b[2]==shadow.image.b[2];
+            if (!change(50,ram,lastWrite && finalTag?finalTag:"F1BorrowedSelector",false,liveSwitch?&staged:nullptr)) return false;
+            if (lastWrite && finalTag) return true;
         }
-        if (borrowed && (dst.b[1]>shadow.image.b[1] || dst.b[2]>shadow.image.b[2]) &&
+        if (borrowed && !provedEnable && (dst.b[1]>shadow.image.b[1] || dst.b[2]>shadow.image.b[2]) &&
             !prove("F1BorrowedModeEnabled")) return fail("borrowed-power-enable-unverified");
         if (!change(2,dst.b[2]) || !change(1,dst.b[1])) return false;
+        if (finalTag) return prove(finalTag,ordinarySwitch);
         return sameCurrent() || fail("target-mismatch");
     }
     bool restoreCold() {
@@ -369,8 +547,15 @@ public:
         return true;
     }
     bool beginCold(const Context *offered=nullptr,int supply=1) {
-        if (!coldCandidate(supply) || original.protect!=0 || (offered && !offered->matches(original)) ||
-            !p.coldLease(original.image)) return fail("cold-start-lease-refused");
+        if (offered) {
+            Context live{};
+            // CBEG runs WRDY on this exact tuple and rechecks the live origin
+            // before binding. Do not run a second WRDY just before it.
+            if (!p.read(live) || !offered->matches(live) || t.mode(live,supply)!=Mode::coldStart ||
+                live.protect || !p.power() || p.aborted()) return fail("cold-start-lease-refused");
+            original=live;
+        } else if (!coldCandidate(supply)) return fail("cold-start-lease-refused");
+        if (original.protect || !p.coldLease(original.image)) return fail("cold-start-lease-refused");
         shadow=original; pending=cleanup=false; borrowed=true;
         return true;
     }

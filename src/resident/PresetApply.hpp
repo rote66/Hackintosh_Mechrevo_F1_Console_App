@@ -97,7 +97,7 @@ inline const char *physicalF5FirmwareSyncStatus(PresetResult result,
     return reason && !strcmp(reason, "already-matched") ? "already-matched" : "verified";
 }
 
-// EC callbacks must verify the resident profile before firmware storage runs.
+// Confirm dispatch and the matching driver record before syncing EFI.
 template<class ApplyEc, class VerifyEc, class WriteFirmware>
 PresetResult applyExplicitPreset(uint32_t value, ApplyEc applyEc,
                                  VerifyEc verifyEc, WriteFirmware writeFirmware) {

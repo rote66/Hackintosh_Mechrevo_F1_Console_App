@@ -110,5 +110,5 @@ assert service.index('setProperty("F1ConsoleOEMSnapshotRaw"') < service.index('s
 assert 'hardwareOemSampleClear("sampling")' not in service
 assert "now + 5000" in service and 'hardwareOemSampleClear("sleeping")' in service
 assert "hardwareOemCurveMatch" in service and "rawIndex = i < 19 ? i : i + 1" in service
-assert 'integer("RVER",v) || v!=24' in resident
+assert 'integer("RVER",v) || v!=27' in resident
 print("PASS: PH4TRX1 hardware mappings and refusal sentinels")

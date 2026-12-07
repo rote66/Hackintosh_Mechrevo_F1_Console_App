@@ -10,7 +10,7 @@ iasl, debugger = sys.argv[1:3]
 root = Path(__file__).resolve().parents[1]
 session_aml = (root / "src/session/session.asl").read_text()
 driver = (root / "src/session/Driver.cpp").read_text()
-assert re.search(r"Name \(RVER,\s*24\)", session_aml)
+assert re.search(r"Name \(RVER,\s*27\)", session_aml)
 assert "Method (F1PR, 0, Serialized)" in session_aml
 assert "ECRW (0x7C5, Zero)" in session_aml
 assert "evaluateInteger(\"F1PR\"" in driver

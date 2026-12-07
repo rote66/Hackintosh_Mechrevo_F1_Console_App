@@ -1,4 +1,33 @@
 private:
+    struct TaskRefs {
+        using Task=task_t;
+        static void retain(Task t) { task_reference(t); }
+        static void release(Task t) { task_deallocate(t); }
+    };
+    f1::AppGrant<TaskRefs> appGrant;
+    char grantTicket[32]{};
+    unsigned grantNumber=0;
+    IOReturn sessionRequest(OSDictionary *d,OSString *op) {
+        const auto caller=current_task();
+        auto ticket=OSDynamicCast(OSString,d->getObject("F1ConsoleTicket"));
+        if (!lock || !caller) return kIOReturnNotReady;
+        IOLockLock(lock);
+        IOReturn rc=kIOReturnBadArgument;
+        if (closing || !running) rc=kIOReturnNotReady;
+        else if (op->isEqualTo("close") && d->getCount()==1) { appGrant.close(caller); rc=kIOReturnSuccess; }
+        else if (op->isEqualTo("prepare") && d->getCount()==1) {
+            grantNumber=appGrant.prepare(caller);
+            snprintf(grantTicket,sizeof(grantTicket),"%llx-%x",static_cast<unsigned long long>(getRegistryEntryID()),grantNumber);
+            rc=grantNumber && setProperty("F1ConsolePendingTicket",grantTicket)?kIOReturnSuccess:kIOReturnNoResources;
+        } else if (ticket && d->getCount()==2 && grantNumber && ticket->isEqualTo(grantTicket)) {
+            if (op->isEqualTo("check")) rc=appGrant.check(caller,grantNumber)?kIOReturnSuccess:kIOReturnNotPrivileged;
+            if (op->isEqualTo("grant")) {
+                const bool admin=IOUserClient::clientHasPrivilege(caller,kIOClientPrivilegeAdministrator)==kIOReturnSuccess;
+                rc=appGrant.grant(grantNumber,admin)?kIOReturnSuccess:kIOReturnNotPrivileged;
+            }
+        }
+        IOLockUnlock(lock); return rc;
+    }
     IOWorkLoop *loop=nullptr;
     IOTimerEventSource *timer=nullptr;
     bool awake=true, running=false;
@@ -13,6 +42,7 @@ private:
     bool touchpadHotkey=true;
     f1::Mode publishedMode=f1::Mode::unknown;
     bool publishedBoost=false, publishedConsoleState=false;
+    bool profileTelemetryDue=false;
     static IOHIDDevice *internalPad(IOService *s) {
         IOHIDDevice *hid=nullptr;
         // VoodooI2C's device nub publishes its backing ACPI device here.
@@ -48,13 +78,19 @@ private:
                 if (self->touchpadHotkey) self->touch.tick(packet);
                 else self->touch.prime(packet);
             }
-            // The ACPI callback only queues this worker; sync firmware after the verified EC path.
+            // The ACPI callback only queues this worker; sync EFI after a completed switch.
             self->control.tick(self->ms());
-            const bool acceptedPhysicalF5=self->control.takeVerifiedPhysicalF5();
+            const bool acceptedPhysicalF5=self->control.takeAcceptedPhysicalF5();
             self->publishConsoleState();
             if (acceptedPhysicalF5) self->syncPhysicalF5Firmware();
-            self->hardwareTick();
-            self->timer->setTimeoutMS(300);
+            const bool queued=self->control.hasQueuedModeKey();
+            if (!queued) {
+                if (self->profileTelemetryDue) {
+                    self->profileTelemetryDue=false; self->hardwarePowerState();
+                }
+                self->hardwareTick();
+            }
+            self->timer->setTimeoutMS(queued?1:300);
         }
         IOLockUnlock(self->lock);
     }
@@ -91,7 +127,7 @@ private:
             setProperty("F1ConsoleProfileEntry","cold-start");
             setProperty("F1ConsoleBoost",static_cast<uint64_t>(boost?1:0),32);
             publishedMode=mode; publishedBoost=boost; publishedConsoleState=true;
-            hardwarePowerState();
+            profileTelemetryDue=true;
             return;
         }
         int performance=-1, zen=-1;
@@ -117,12 +153,12 @@ private:
             mode==f1::Mode::empty00?"empty00":mode==f1::Mode::emptyA0?"emptyA0":"preset");
         setProperty("F1ConsoleBoost",static_cast<uint64_t>(boost?1:0),32);
         publishedMode=mode; publishedBoost=boost; publishedConsoleState=true;
-        hardwarePowerState();
+        profileTelemetryDue=true;
     }
     void quiesce() {
         IOLockLock(lock);
         if (running) {
-            running=false; touch.suspend(); control.stop();
+            running=false; appGrant.clear(); touch.suspend(); control.stop();
             publishConsoleState();
         }
         (void)hardwareSleep();
@@ -153,6 +189,8 @@ public:
     }
     IOReturn setProperties(OSObject *obj) override {
         auto d=OSDynamicCast(OSDictionary,obj);
+        auto session=d?OSDynamicCast(OSString,d->getObject("F1ConsoleSession")):nullptr;
+        if (session) return sessionRequest(d,session);
         if (!d || !d->getObject("F1ConsoleCommand")) return kIOReturnUnsupported;
         return consoleProperties(obj);
     }
@@ -226,7 +264,7 @@ public:
     bool start(IOService *provider) override {
         if (!IOService::start(provider) || !(dev=OSDynamicCast(IOACPIPlatformDevice,provider))) return false;
         UInt32 v=0;
-        if (!dsdt() || !integer("RVER",v) || v!=24 ||
+        if (!dsdt() || !integer("RVER",v) || v!=27 ||
             !block("GMNG",&tables.gaming,50) || !block("OFFC",&tables.office,50) ||
             !block("GLOW",&tables.perfLow,50) || !block("GMED",&tables.perfMed,50) ||
             !block("GMNG",&tables.perfHigh,50) || !block("OLOW",&tables.zen20,50) ||
@@ -237,6 +275,8 @@ public:
             !known(tables.zen20,"A01428363CFFFFFFFFFFFFFFFFFFFFFFFFFFFF2D39FFFFFFFFFFFFFFFFFFFFFFFFFF00323C3C3C3C3C3C3C3C3C3C3C3C3C3C") ||
             !known(tables.zen30,"A01E28363C4146FFFFFFFFFFFFFFFFFFFFFFFF2D394042FFFFFFFFFFFFFFFFFFFFFF00323C46646464646464646464646464") ||
             !known(tables.zen40,"A02828363C4146494BFFFFFFFFFFFFFFFFFFFF2D394042484AFFFFFFFFFFFFFFFFFF00323C4664788C8C8C8C8C8C8C8C8C8C")) return false;
+        if (!integer("OPRG",v)) return false;
+        oemSerial=v>>8;
         if (!(lock=IOLockAlloc()) || !(loop=IOWorkLoop::workLoop()) ||
             !(timer=IOTimerEventSource::timerEventSource(this,fired)) ||
             loop->addEventSource(timer)!=kIOReturnSuccess) return false;
@@ -286,6 +326,7 @@ public:
         quiesce(); PMstop(); loop->removeEventSource(timer); IOService::stop(provider);
     }
     void free() override {
+        appGrant.clear();
         OSSafeReleaseNULL(timer); OSSafeReleaseNULL(loop);
         if (lock) IOLockFree(lock); IOService::free();
     }

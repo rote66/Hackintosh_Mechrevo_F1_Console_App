@@ -1,5 +1,5 @@
 #ifdef F1_DUAL
-Name (RVER, 24)
+Name (RVER, 27)
 Name (TPKT, Zero)
 Name (TTIM, Zero)
 Method (TKEY, 1, Serialized) {
@@ -22,6 +22,8 @@ Name (CSEL, 0x80)
 Name (CIMG, Buffer (50) { 0x80, 0x3C, 0x3C })
 Name (C80I, Buffer (50) { 0x80, 0x3C, 0x3C })
 Name (CPRF, Package () { OFFC, GMNG, OLOW, OHIG, GLOW, GMED })
+Name (OPRF, Package () { GLOW, GMED, GMNG, OLOW, OFFC, OHIG })
+Name (OPRG, Zero)
 #else
 Name (RVER, 8)
 #endif
@@ -61,6 +63,24 @@ Method (MARK, 0, Serialized)
     }
     Return (Local0)
 }
+#ifdef F1_DUAL
+// Owned preset switches already take two full CTXTs and a live F1OC.
+// Keep independent selector, limit and curve-tail replies, including high bytes.
+Name (OWAD, Package () {0x751,0x783,0x784,0xF2F})
+Method (OWIT, 0, Serialized)
+{
+    Local0 = Buffer (8) {}
+    For (Local1 = Zero, Local1 < 4, Local1++) {
+        Local2 = DerefOf (OWAD [Local1])
+        Local3 = \_SB.AMW0.RKBC (Local2 & 255, Local2 >> 8)
+        If (ObjectType (Local3) != 3) { Return (Buffer (1) {}) }
+        If (SizeOf (Local3) < 2) { Return (Buffer (1) {}) }
+        Local0 [Local1*2] = DerefOf (Local3 [0])
+        Local0 [Local1*2 + 1] = DerefOf (Local3 [1])
+    }
+    Return (Local0)
+}
+#endif
 Method (PAIR, 1, Serialized)
 {
     If (Arg0 == Zero) { Local0 = 0xC6 } Else { Local0 = 0x41 }
@@ -94,6 +114,37 @@ Method (CPOK, 0, Serialized)
         (\_SB.INOU.ECRR (0x78E) == 0x6C) && (\_SB.INOU.ECRR (0x7C5) == Zero))
 }
 #ifdef F1_DUAL
+// Only resident-owned, enabled OEM tables. No caller-provided addresses or bytes.
+// OPRG records the request and last attempted write, not independent EC readback.
+Method (OSET, 4, Serialized)
+{
+    If (Arg3 == Zero || Arg3 > 0xFFFFFF) { Return (Zero) }
+    OPRG = Arg3 << 8
+    If (Arg0 >= 6 || Arg1 > One || PSRC != Arg1 || (OWND + COWN) != One ||
+        (Arg2 >> 8) != COWN || BTRY != 0x100 || !CPOK () ||
+        \_SB.PC00.LPCB.EC0.XCIN != Arg1 || \_SB.INOU.ECRR (0x741) != One ||
+        \_SB.INOU.ECRR (0x7C6) != 4 || \_SB.INOU.ECRR (0xF10) != Zero ||
+        \_SB.INOU.ECRR (0x751) != (Arg2 & 255) || (Arg2 & 0x40) != BOWN ||
+        ((Arg2 & 0xBF) != Zero && (Arg2 & 0xBF) != 0xA0)) { Return (Zero) }
+    Local0 = DerefOf (OPRF [Arg0])
+    For (Local1 = Zero, Local1 < 50, Local1++) {
+        If (\_SB.PC00.LPCB.EC0.XCIN != Arg1) { Return (Zero) }
+        If (Local1 == Zero) { Local2 = Zero }
+        ElseIf (Local1 <= 45) {
+            Divide (Local1 - One, 3, Local3, Local4)
+            If (Local3 == Zero) { Local2 = 3 + Local4 }
+            ElseIf (Local3 == One) { Local2 = 19 + Local4 }
+            Else { Local2 = 34 + Local4 }
+        } ElseIf (Local1 == 46) { Local2 = 18 }
+        ElseIf (Local1 == 47) { Local2 = 49 }
+        Else { Local2 = Local1 - 47 }
+        Local5 = DerefOf (Local0 [Local2])
+        If (!Local1) { Local5 |= BOWN }
+        OPRG++
+        \_SB.INOU.ECRW (ADDR (Local2), Local5)
+    }
+    Return (\_SB.PC00.LPCB.EC0.XCIN == Arg1)
+}
 // A power pair is restorable only through a complete OEM curve with BOTH limits.
 Method (CLIM, 2, Serialized)
 {
@@ -295,30 +346,21 @@ Method (CBOK, 0, Serialized)
 }
 Method (CBEG, 4, Serialized)
 {
-    If (OWND || !CPOK () || Arg3 > One || \_SB.PC00.LPCB.EC0.XCIN != Arg3 ||
-        \_SB.INOU.ECRR (0x741) != One || PAIR (One) != 0x2201 ||
-        \_SB.INOU.ECRR (0x7C6) != Zero || PAIR (Zero) != Zero) { Return (Zero) }
-    Local0 = SNAP ()
-    If (SizeOf (Local0) != 50 || !CLIM (Arg1, Arg2) || !WRDY (Arg0, Arg1, Arg2, Arg3) ||
-        DerefOf (Local0 [0]) != Arg0 || DerefOf (Local0 [1]) != Arg1 || DerefOf (Local0 [2]) != Arg2) { Return (Zero) }
-    Local1 = MARK ()
-    Sleep (120)
-    Local2 = MARK ()
-    Local3 = Buffer (12) { 0x12,0x01,0,0x6C }
-    Local3 [2] = Arg0 Local3 [4] = Arg1 Local3 [5] = Arg2 Local3 [6] = Arg2
-    If (SizeOf (Local1) != 12 || Local1 != Local2 || Local1 != Local3 ||
-        SNAP () != Local0 || \_SB.INOU.ECRR (0x741) != One ||
-        \_SB.PC00.LPCB.EC0.XCIN != Arg3 || PAIR (One) != 0x2201 ||
-        \_SB.INOU.ECRR (0x7C6) != Zero || PAIR (Zero) != Zero ||
-        \_SB.INOU.ECRR (0x751) != Arg0 || !CPOK () || \_SB.INOU.ECRR (0xF10) != Zero) { Return (Zero) }
-    Local4 = Buffer (50) {}
-    Local4 [0] = Arg0 Local4 [1] = Arg1 Local4 [2] = Arg2
-    If (Local0 != Local4 || OWND || COWN || BOWN || PSRC != 0xFF) { Return (Zero) }
+    // WRDY samples the exact CTXT, MARK and independent F1OC on both sides
+    // of one stability window. Only this invocation can authorize the lease.
+    If (!CLIM (Arg1, Arg2) || !CPOK () || !WRDY (Arg0, Arg1, Arg2, Arg3)) { Return (Zero) }
+    Local0 = Buffer (50) {}
+    Local0 [0] = Arg0 Local0 [1] = Arg1 Local0 [2] = Arg2
+    // Close the sampling window before publishing any ownership. SNAP skips F10.
+    If (PAIR (One) != 0x2201 || PAIR (Zero) != Zero || SNAP () != Local0 ||
+        \_SB.INOU.ECRR (0xF10) != Zero || !CPOK () || \_SB.INOU.ECRR (0x741) != One ||
+        \_SB.INOU.ECRR (0x7C6) != Zero || \_SB.PC00.LPCB.EC0.XCIN != Arg3 ||
+        (PRST != Zero && PRST != 3 && PRST != 5) ||
+        OWND || COWN || BOWN || BTRY != 0x100 || PSRC != 0xFF) { Return (Zero) }
     CIMG = Local0
     CSEL = Arg0
     PSRC = Arg3
     COWN = One
-    If (!CBOK ()) { COWN = Zero PSRC = 0xFF CSEL = 0x80 CIMG = C80I Return (Zero) }
     Return (One)
 }
 // Fast per-byte guard; the caller compares the complete 50-byte shadow and

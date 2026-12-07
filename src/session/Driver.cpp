@@ -5,6 +5,7 @@
 #include <kern/clock.h>
 #include <libkern/OSAtomic.h>
 #include "Session.hpp"
+#include "../resident/AppGrant.hpp"
 #include "../Hardware.inc"
 #include "../resident/PresetApply.hpp"
 #ifdef F1_RESIDENT
@@ -27,9 +28,24 @@ class F1Profile : public IOService {
     uint64_t presetRequest=0;
     uint64_t hotkeyFirmwareSyncSequence=0;
     f1::Tables tables{};
+    struct SampleTime { unsigned count=0; uint64_t elapsed=0; };
+    enum { contextRead,markerRead,borrowedReadTime,byteWrite,witnessRead,oemWrite,coldBegin,methodCount };
+    unsigned oemSerial=0;
+    SampleTime presetSamples[methodCount]{};
+    bool timingPreset=false;
+    template<class F> auto measured(unsigned method,F invoke) -> decltype(invoke()) {
+        if (!timingPreset || method>=methodCount) return invoke();
+        const auto start=ms();
+        const auto result=invoke();
+        ++presetSamples[method].count;
+        presetSamples[method].elapsed+=ms()-start;
+        return result;
+    }
     bool block(const char *key,void *dst,unsigned len) {
         OSObject *result=nullptr;
-        auto rc=dev->evaluateObject(key,&result);
+        const unsigned method=!strcmp(key,"CTXT")?contextRead:!strcmp(key,"MARK")?markerRead:
+            !strcmp(key,"CCTX")?borrowedReadTime:!strcmp(key,"OWIT")?witnessRead:methodCount;
+        const auto rc=measured(method,[&]{return dev->evaluateObject(key,&result);});
         auto d=OSDynamicCast(OSData,result);
         bool ok=rc==kIOReturnSuccess && d && d->getLength()==len && d->getBytesNoCopy();
         if (ok) memcpy(dst,d->getBytesNoCopy(),len);
@@ -102,6 +118,22 @@ public:
     }
     bool aborted() { return closing || cancel || gap; }
     bool read(f1::Context &c) { return block("CTXT",&c,sizeof(c)); }
+    bool switchSnapshot(f1::SwitchSnapshot &s) { return block("F1OC",&s,sizeof(s)); }
+    bool oemPreset(unsigned id,unsigned source,unsigned selector,bool borrowed,unsigned &attempted) {
+        static const char *const snapshots[]={"F1Verified","F1VerifiedRKBC","F1VerifiedOWIT",
+             "F1BeforeKey","F1BeforeKeyRKBC","F1BeforeKeyOWIT",
+             "F1ConsoleBefore","F1ConsoleBeforeRKBC","F1ConsoleBeforeOWIT"};
+        for (auto key:snapshots) removeProperty(key);
+        oemSerial=oemSerial%0xffffff+1;
+        const unsigned args[]={id,source,selector|(borrowed?0x100u:0u),oemSerial};
+        const bool ok=measured(oemWrite,[&]{ return call("OSET",args,4); });
+        if (!ok) {
+            UInt32 progress=0;
+            if (integer("OPRG",progress) && (progress>>8)==oemSerial && (progress&255)<=50)
+                attempted=progress&255;
+        }
+        return ok;
+    }
     void delay(unsigned n) { IOSleep(n); }
     bool count(unsigned &v) { return integer("BCNT",v); }
 #ifdef F1_RESIDENT
@@ -119,7 +151,7 @@ public:
     void fanState(const char *state) { setProperty("F1FanBoost",state); }
     bool coldLease(const f1::Image &image) {
         unsigned args[]={image.b[0],image.b[1],image.b[2],unsigned(boundSource)};
-        return power() && !aborted() && call("CBEG",args,4);
+        return power() && !aborted() && measured(coldBegin,[&]{return call("CBEG",args,4);});
     }
     bool wakeReady(const f1::Image &image) {
         unsigned args[]={image.b[0],image.b[1],image.b[2],unsigned(boundSource)};
@@ -162,22 +194,17 @@ public:
             integer("BTRY",attempt) && attempt==0x100;
     }
     bool borrowedRead(f1::Context &c) {
-        OSObject *result=nullptr;
-        const auto rc=dev->evaluateObject("CCTX",&result);
-        auto d=OSDynamicCast(OSData,result);
-        bool ok=rc==kIOReturnSuccess && d && d->getLength()==56 && d->getBytesNoCopy();
-        if (ok) {
-            const auto *p=static_cast<const unsigned char*>(d->getBytesNoCopy());
-            c.board=p[0]; c.cap=p[1]; c.gate=p[2]; c.protect=p[3]; c.ram=p[4];
-            memcpy(c.image.b,p+5,50);
-            c.ramLo=c.ram; c.ramHi=0; c.gateLo=c.gate; c.gateHi=0x22; c.ac=p[55];
-        }
-        OSSafeReleaseNULL(result);
-        return ok;
+        f1::Byte wire[56]{};
+        if (!block("CCTX",wire,sizeof(wire))) return false;
+        c.board=wire[0]; c.cap=wire[1]; c.gate=wire[2]; c.protect=wire[3]; c.ram=wire[4];
+        memcpy(c.image.b,wire+5,50);
+        c.ramLo=c.ram; c.ramHi=0; c.gateLo=c.gate; c.gateHi=0x22; c.ac=wire[55];
+        return true;
     }
 #endif
     bool cas(unsigned i,unsigned before,unsigned after) {
-        unsigned args[]={i,before,after}; return call("SCAS",args,3);
+        unsigned args[]={i,before,after};
+        return measured(byteWrite,[&]{return call("SCAS",args,3);});
     }
     bool gate(bool on) {
         unsigned args[]={on?1u:0u};
@@ -202,6 +229,17 @@ public:
     }
     void save(const char *key,const f1::Context *c) { hexProperty(key,c); }
     void clearWakeSample() { removeProperty("F1WakeScan"); }
+    bool readMark(f1::Markers &m,const char *) { return block("MARK",&m,sizeof(m)); }
+    bool readSwitchWitness(f1::SwitchWitness &w,const char *) { return block("OWIT",&w,sizeof(w)); }
+    void saveSwitchWitness(const char *tag,const f1::SwitchWitness *w) {
+        char key[48]; snprintf(key,sizeof(key),"%sRKBC",tag); removeProperty(key);
+        snprintf(key,sizeof(key),"%sOWIT",tag); hexProperty(key,w);
+    }
+    void saveMarks(const char *tag,const f1::Markers *m) {
+        char key[48]; snprintf(key,sizeof(key),"%sOWIT",tag); removeProperty(key);
+        snprintf(key,sizeof(key),"%sRKBC",tag);
+        hexProperty(key,m);
+    }
     bool readMarks(f1::Markers &out) {
         f1::Markers a{},b{};
         if (!block("MARK",&a,sizeof(a))) return false;
@@ -293,6 +331,12 @@ public:
         if (!strcmp(command,"preset")) {
             if (value>5 || closing || aborted()) return false;
             const uint64_t request=++presetRequest;
+            const uint64_t started=ms();
+            uint64_t firmwareStart=0;
+            removeProperty("F1ConsolePresetWorkMs");
+            removeProperty("F1ConsolePresetEcMs");
+            removeProperty("F1ConsolePresetEfiMs");
+            removeProperty("F1ConsolePresetEcBreakdown");
             const bool receiptStarted=
                 setProperty("F1ConsolePresetStatus","pending") &&
                 setProperty("F1ConsolePresetTarget",static_cast<uint64_t>(value),32) &&
@@ -301,7 +345,11 @@ public:
 
             const auto result=f1::applyExplicitPreset(value,
                 [&](const f1::ExplicitPreset &preset) {
-                    return residentConsoleSet(preset.command,preset.value);
+                    for (auto &sample:presetSamples) sample={};
+                    timingPreset=true;
+                    const bool ok=residentConsoleSet(preset.command,preset.value);
+                    timingPreset=false;
+                    return ok;
                 },
                 [&](const f1::ExplicitPreset &preset) {
                     if (control.profile()!=preset.target) return false;
@@ -314,6 +362,7 @@ public:
                     return verified;
                 },
                 [&](uint8_t target,uint8_t &readback,const char *&reason) {
+                    firmwareStart=ms();
                     const bool written=f1::hardware::FirmwarePowerModeWrite().set(
                         target,readback,reason);
                     hardwareFirmwarePowerMode();
@@ -328,6 +377,20 @@ public:
                     return written;
                 });
             if (result==f1::PresetResult::ecFailed) publishConsoleState();
+            const auto ended=ms();
+            char detail[272];
+            snprintf(detail,sizeof(detail),"CTXT:%u/%llu MARK:%u/%llu CCTX:%u/%llu SCAS:%u/%llu OWIT:%u/%llu OSET:%u/%llu CBEG:%u/%llu",
+                presetSamples[contextRead].count,presetSamples[contextRead].elapsed,
+                presetSamples[markerRead].count,presetSamples[markerRead].elapsed,
+                presetSamples[borrowedReadTime].count,presetSamples[borrowedReadTime].elapsed,
+                presetSamples[byteWrite].count,presetSamples[byteWrite].elapsed,
+                presetSamples[witnessRead].count,presetSamples[witnessRead].elapsed,
+                presetSamples[oemWrite].count,presetSamples[oemWrite].elapsed,
+                presetSamples[coldBegin].count,presetSamples[coldBegin].elapsed);
+            setProperty("F1ConsolePresetEcBreakdown",detail);
+            setProperty("F1ConsolePresetEcMs",(firmwareStart?firmwareStart:ended)-started,64);
+            if (firmwareStart) setProperty("F1ConsolePresetEfiMs",ended-firmwareStart,64);
+            setProperty("F1ConsolePresetWorkMs",ended-started,64);
             const bool published=setProperty("F1ConsolePresetStatus",f1::presetStatus(result));
             return published && result!=f1::PresetResult::ecFailed && result!=f1::PresetResult::invalid;
         }
@@ -396,12 +459,14 @@ public:
         const uint64_t raw=val?val->unsigned64BitValue():0;
         if (!cmd || !val || d->getCount()!=2 || raw>0xFFFFFFFFULL)
             return kIOReturnUnsupported;
-        if (IOUserClient::clientHasPrivilege(current_task(),kIOClientPrivilegeAdministrator)!=kIOReturnSuccess)
-            return kIOReturnNotPrivileged;
+        const auto caller=current_task();
+        const bool admin=IOUserClient::clientHasPrivilege(caller,kIOClientPrivilegeAdministrator)==kIOReturnSuccess;
         if (!lock || !IOLockTryLock(lock)) return kIOReturnBusy;
 #ifdef F1_RESIDENT
+        if (!admin && !appGrant.allows(caller)) { IOLockUnlock(lock); return kIOReturnNotPrivileged; }
         const bool ok=!closing && running && awake && consoleSet(cmd->getCStringNoCopy(),static_cast<UInt32>(raw));
 #else
+        (void)admin;
         const bool ok=false;
 #endif
         IOLockUnlock(lock);
@@ -447,7 +512,7 @@ public:
         if (!IOService::start(p) || !(dev=OSDynamicCast(IOACPIPlatformDevice,p))) return false;
         UInt32 v=0;
 #ifdef F1_DUAL
-        const UInt32 expectedVersion=24;
+        const UInt32 expectedVersion=27;
 #else
         const UInt32 expectedVersion=8;
 #endif

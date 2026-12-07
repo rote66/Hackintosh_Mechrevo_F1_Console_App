@@ -20,7 +20,8 @@ template<class P> class Resident {
     bool bootSamplePending=true,wakeSamplePending=false;
     int initialSupply=-1;
     const char *protectionRecovery="idle";
-    bool verifiedPhysicalF5=false;
+    bool acceptedPhysicalF5=false;
+    bool coldKeyPending=false;
     int supply=-1;
     unsigned seen=0,fanSeen=0;
     bool boosted=false;
@@ -35,13 +36,16 @@ template<class P> class Resident {
         p.fanProtectionRecoveryStatus(state);
     }
     void fail(const char *reason) {
+        coldKeyPending=false;
         fanOp=FanOp::none;
         physicalTarget=Mode::unknown; interruptedProfile=idleTransfer=sleepRollback=false;
         fault=true; active=false; coldAvailable=false;
         if (!borrowedCold && sleepStep!=SleepStep::confirm) p.gate(false);
         p.fanState("unconfirmed"); p.state(reason); p.notice("fault");
     }
-    bool select(Mode m) { return tx.move(m) && tx.prove("F1Verified") && p.power(); }
+    bool select(Mode m,bool provenAtEntry=false,bool ordinarySwitch=false) {
+        return tx.move(m,provenAtEntry,"F1Verified",ordinarySwitch) && p.power();
+    }
     bool profilePowerChanged() {
         Context v{};
         return p.source()!=supply || (p.read(v) && v.ac<=1 && v.ac!=supply);
@@ -61,10 +65,11 @@ template<class P> class Resident {
         }
         return true;
     }
-    bool writePhysicalTarget() {
-        if (officeFirst && !select(Mode::office)) return false;
+    bool writePhysicalTarget(bool provenAtEntry=false,bool ordinarySwitch=false) {
+        if (officeFirst && !select(Mode::office,provenAtEntry,ordinarySwitch)) return false;
+        if (officeFirst) provenAtEntry=true;
         officeFirst=false;
-        return select(physicalTarget);
+        return select(physicalTarget,provenAtEntry,ordinarySwitch);
     }
     void finishPhysical() {
         if (!p.count(seen)) { fail("counter-unavailable"); return; }
@@ -73,7 +78,7 @@ template<class P> class Resident {
         p.event("F1WorkMs",static_cast<unsigned>(p.ms()-physicalStart));
         p.fanState(boosted?"on":"auto");
         p.state(name(current)); p.notice(name(current));
-        verifiedPhysicalF5=true;
+        acceptedPhysicalF5=true;
     }
     bool stillOn(int next) {
         Context v{};
@@ -376,9 +381,10 @@ template<class P> class Resident {
 public:
     Resident(P &port,const Tables &t):p(port),tx(port,t){}
     bool verifiedActive() const { return active && !fault; }
-    bool takeVerifiedPhysicalF5() {
-        const bool accepted=verifiedPhysicalF5;
-        verifiedPhysicalF5=false;
+    bool hasQueuedModeKey() const { return coldKeyPending && verifiedActive() && fanOp==FanOp::none; }
+    bool takeAcceptedPhysicalF5() {
+        const bool accepted=acceptedPhysicalF5;
+        acceptedPhysicalF5=false;
         return accepted;
     }
     bool coldStartAvailable() const { return coldAvailable && !fault && supply>=0 && p.power(); }
@@ -387,8 +393,10 @@ public:
         if (target!=Mode::perfLow && target!=Mode::perfMed && target!=Mode::perfHigh &&
             target!=Mode::zen20 && target!=Mode::zen30 && target!=Mode::zen40) return false;
         if (fault || p.aborted() || (!active && !beginColdLease())) return false;
-        const bool ready=tx.prove("F1ConsoleBefore") && p.power();
-        bool applied=ready && select(target);
+        const bool changing=!equivalent(target,current);
+        const bool direct=tx.oemReady();
+        const bool ready=(direct || tx.prove("F1ConsoleBefore",true)) && p.power();
+        bool applied=ready && (direct?tx.oemSelect(target):(!changing || select(target,true,changing)));
         if (!applied && profilePowerChanged()) {
             // One synchronous continuation. A command already reported failed can only roll back.
             if (!rebindJournal(p.source())) {
@@ -436,6 +444,7 @@ public:
         if (interruptedProfile && !borrowedCold) p.gate(false);
     }
     void suspend() {
+        if (coldKeyPending) { coldKeyPending=false; p.notice("ready"); }
         bootSamplePending=false; wakeSamplePending=true;
         // Never replay a physical key across sleep. An interrupted journal can
         // still restore the last completed profile via the non-key recovery.
@@ -467,7 +476,7 @@ public:
         p.state("waiting-power");
     }
     void tick(unsigned long long now) {
-        verifiedPhysicalF5=false;
+        acceptedPhysicalF5=false;
         if (fault) { unsigned n=0,f=0; p.keys(n,f); return; }
         const int next=p.source();
         if (fanOp!=FanOp::none) {
@@ -535,7 +544,13 @@ public:
                     return;
                 }
                 const unsigned oldSeen=seen,oldFanSeen=fanSeen;
-                if (!beginColdLease()) return;
+                if (modeEdge && f==fanSeen && now>=quietUntil) {
+                    coldKeyPending=true; physicalStart=now; p.notice("pending");
+                }
+                if (!beginColdLease()) {
+                    if (coldKeyPending) { coldKeyPending=false; p.notice("ready"); }
+                    return;
+                }
                 // Reuse the ordinary debounce and simultaneous-edge path for
                 // the newly observed event, but ignore any pre-baseline count.
                 seen=oldSeen; fanSeen=oldFanSeen;
@@ -556,12 +571,19 @@ public:
             }
         }
         unsigned delta=n-seen; seen=n;
-        if (!delta) return;
+        if (!delta) {
+            if (coldKeyPending) { coldKeyPending=false; p.notice("ready"); }
+            return;
+        }
         bool suppressed=delta!=1 || now<quietUntil;
         quietUntil=now+500;
-        if (suppressed) return;
+        if (suppressed) {
+            if (coldKeyPending) { coldKeyPending=false; p.notice("ready"); }
+            return;
+        }
         tx.why="-"; tx.pending=tx.cleanup=false;
-        p.notice("pending");
+        if (!coldKeyPending) { physicalStart=now; p.notice("pending"); }
+        coldKeyPending=false;
         const bool gamingFamily=current==Mode::gaming || current==Mode::perfLow ||
             current==Mode::perfMed || current==Mode::perfHigh;
         Mode dest=gamingFamily?Mode::office:Mode::gaming;
@@ -571,13 +593,14 @@ public:
                 dest=savedFamily==1?Mode::office:Mode::gaming;
         }
         // Acquire a blank image through Office before applying a Game target.
-        physicalTarget=dest; physicalStart=now;
+        physicalTarget=dest;
         officeFirst=blank(current) && dest!=Mode::office;
-        if (!tx.prove("F1BeforeKey") || !p.power()) {
+        const bool direct=tx.oemReady();
+        if ((!direct && !tx.prove("F1BeforeKey",true)) || !p.power()) {
             if (!deferProfile()) fail("state-changed-before-key");
             return;
         }
-        if (!writePhysicalTarget()) {
+        if (!(direct?tx.oemSelect(physicalTarget):writePhysicalTarget(true,true))) {
             if (deferProfile()) return;
             bool edge=false;
             bool restored=p.power() && tx.recover(current,"F1RolledBack",&edge);
