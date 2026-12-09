@@ -4,6 +4,8 @@
 
 ** Vibe Coding Project**
 
+![F1 控制台界面](docs/F1-MAC-CONSOLE.png)
+
 ## 包内文件
 
 ```text
@@ -40,6 +42,8 @@ EFI/OC/Kexts/F1Profile.kext
 1. 两份 AML 和 kext，修改 `config.plist`，Lilu 应在 F1Profile 前加载。
 2. 将 `app/F1Console.app` 放入“应用程序”。
 3. 打开「设备信息 → 设备诊断 → 驱动状态」查看只读报告。看到报告提示后才操作。无需挂载 EFI 或打开终端。
+
+![F1 控制台设备信息](docs/F1-MAC-CONSOLE-INFO.png)
 
 **未在其他F1设备上测试，如有问题后果自负**
 
