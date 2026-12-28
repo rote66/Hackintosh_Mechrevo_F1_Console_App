@@ -61,8 +61,8 @@ dsdt=$(printf '%s' "$oem_dsdt" | perl -0777 -e 'my $hex = do { local $/; <STDIN>
 printf '"DSDT"=<%s>\n"SSDT-1"=<%s>\n"SSDT-2"=<%s>\n' "$dsdt" "$pwrb" "$profile" > "$fixture"
 bash "$script" > "$t/real-a"
 grep -q 'Q53 路由：patched' "$t/real-a"
-grep -q 'PwrKey SSDT：唯一有效表；已知 0.9.1 A / 0.9.7 共用哈希' "$t/real-a"
-grep -q 'F5Prof SSDT：唯一有效表；已知 0.9.26 至 0.9.27 共用表（RVER 27/CBEG）' "$t/real-a"
+grep -q 'PwrKey SSDT：唯一有效表；已知 0.9.28 至 0.9.29 共用表（电源键映射不变）' "$t/real-a"
+grep -q 'F5Prof SSDT：唯一有效表；已知 0.9.29（RVER 29/按需接管）' "$t/real-a"
 grep -q '两表均未见 F12 宏、映射或 RKAE' "$t/real-a"
 
 # A valid synthetic pair exercises the legacy F12 markers; an unmatched handler is partial.

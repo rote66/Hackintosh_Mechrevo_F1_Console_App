@@ -1,5 +1,5 @@
 #ifdef F1_DUAL
-Name (RVER, 27)
+Name (RVER, 29)
 Name (TPKT, Zero)
 Name (TTIM, Zero)
 Method (TKEY, 1, Serialized) {
@@ -19,6 +19,8 @@ Name (BTRY, 0x100) // Exact destination of one unresolved FANB write, or none.
 Name (COWN, Zero)
 Name (PRST, Zero)
 Name (CSEL, 0x80)
+Name (CGAT, One)  // Original gate, not the gate while the lease is active.
+Name (CRAM, Zero) // Original full RAM pair, including its high byte.
 Name (CIMG, Buffer (50) { 0x80, 0x3C, 0x3C })
 Name (C80I, Buffer (50) { 0x80, 0x3C, 0x3C })
 Name (CPRF, Package () { OFFC, GMNG, OLOW, OHIG, GLOW, GMED })
@@ -154,6 +156,19 @@ Method (CLIM, 2, Serialized)
     }
     Return (Zero)
 }
+// Both commands at zero permit stopped or coasting tach readings unless
+// restoring protection. Never infer a table identity from duty or RPM.
+Method (FVOK, 2, Serialized)
+{
+    Local0 = !Arg1 && !DerefOf (Arg0 [54]) && !DerefOf (Arg0 [55])
+    For (Local1 = Zero, Local1 < 2, Local1++) {
+        Local2 = DerefOf (Arg0 [54 + Local1])
+        Local3 = 56 + Local1 * 2
+        Local4 = (DerefOf (Arg0 [Local3]) << 8) | DerefOf (Arg0 [Local3 + One])
+        If (Local2 > 200 || Local4 == 0xFFFF || (!Local0 && (!Local2 || !Local4))) { Return (Zero) }
+    }
+    Return (One)
+}
 // Prove a blank curve, including F10 which CTXT omits. Power limits and live
 // fan readings are not a curve identity. Only the original Zen tuple may bypass.
 // Arg4 is the host's bound supply. Arg5 requires running fans for recovery,
@@ -183,14 +198,7 @@ Method (ZCHK, 6, Serialized)
     }
     // The two legacy performance origins did not require spinning fans.
     If (Arg1 == 0xA0 || Arg2 != 0x3C || Arg3 != 0x3C) {
-        // Both commands at zero permit stopped or coasting tach readings.
-        Local5 = !Arg5 && !DerefOf (Local2 [54]) && !DerefOf (Local2 [55])
-        For (Local3 = Zero, Local3 < 2, Local3++) {
-            Local4 = DerefOf (Local2 [54 + Local3])
-            Local6 = 56 + Local3 * 2
-            Local7 = (DerefOf (Local2 [Local6]) << 8) | DerefOf (Local2 [Local6 + One])
-            If (Local4 > 200 || Local7 == 0xFFFF || (!Local5 && (!Local4 || !Local7))) { Return (Zero) }
-        }
+        If (!FVOK (Local2, Arg5)) { Return (Zero) }
     }
     Return (!OWND && !COWN && !BOWN && BTRY == 0x100 && PSRC == 0xFF && \_SB.PC00.LPCB.EC0.XCIN == Arg4)
 }
@@ -348,7 +356,9 @@ Method (CBEG, 4, Serialized)
 {
     // WRDY samples the exact CTXT, MARK and independent F1OC on both sides
     // of one stability window. Only this invocation can authorize the lease.
-    If (!CLIM (Arg1, Arg2) || !CPOK () || !WRDY (Arg0, Arg1, Arg2, Arg3)) { Return (Zero) }
+    // WRDY restricts selectors to 00/80/A0 and proves every byte including F10.
+    If ((Arg1 || Arg2) && !CLIM (Arg1, Arg2)) { Return (Zero) }
+    If (!CPOK () || !WRDY (Arg0, Arg1, Arg2, Arg3)) { Return (Zero) }
     Local0 = Buffer (50) {}
     Local0 [0] = Arg0 Local0 [1] = Arg1 Local0 [2] = Arg2
     // Close the sampling window before publishing any ownership. SNAP skips F10.
@@ -359,7 +369,99 @@ Method (CBEG, 4, Serialized)
         OWND || COWN || BOWN || BTRY != 0x100 || PSRC != 0xFF) { Return (Zero) }
     CIMG = Local0
     CSEL = Arg0
+    CGAT = One
+    CRAM = Zero
     PSRC = Arg3
+    COWN = One
+    Return (One)
+}
+// Additional lease shapes. Arg0 is a CTXT to compare, never a write buffer.
+// Closed blank with a known PL pair, or a complete OEM curve with both
+// limits at default or (on an already open gate) its own original limits.
+Method (LREF, 1, Serialized)
+{
+    If (ObjectType (Arg0) != 3) { Return (Zero) }
+    If (SizeOf (Arg0) != 60) { Return (Zero) }
+    Local0 = DerefOf (Arg0 [2])
+    Local1 = DerefOf (Arg0 [4])
+    Local2 = DerefOf (Arg0 [56])
+    If (DerefOf (Arg0 [0]) != 0x12 || DerefOf (Arg0 [1]) != 0x6C || Local0 > One ||
+        DerefOf (Arg0 [3]) || DerefOf (Arg0 [55]) != Local1 || (Local2 && Local2 != 0x22) ||
+        DerefOf (Arg0 [57]) != Local0 || DerefOf (Arg0 [58]) != 0x22 ||
+        DerefOf (Arg0 [59]) > One) { Return (Zero) }
+    Local3 = DerefOf (Arg0 [5])
+    Local4 = DerefOf (Arg0 [6])
+    Local5 = DerefOf (Arg0 [7])
+    If (!Local1) {
+        If (Local0 || Local2 || (Local3 != Zero && Local3 != 0x80 && Local3 != 0xA0) ||
+            !CLIM (Local4, Local5)) { Return (Zero) }
+        Return (Mid (Arg0, 8, 47) == Buffer (47) {})
+    }
+    If (Local1 != 4) { Return (Zero) }
+    For (Local6 = Zero, Local6 < SizeOf (CPRF), Local6++) {
+        Local7 = DerefOf (CPRF [Local6])
+        If (Local3 == DerefOf (Local7 [0]) && Mid (Arg0, 8, 47) == Mid (Local7, 3, 47) &&
+            ((!Local4 && !Local5) || (Local0 && Local4 == DerefOf (Local7 [1]) &&
+            Local5 == DerefOf (Local7 [2])))) { Return (One) }
+    }
+    Return (Zero)
+}
+Method (LCAP, 1, Serialized)
+{
+    If (OWND || COWN || BOWN || BTRY != 0x100 || PSRC != 0xFF ||
+        (PRST != Zero && PRST != 3 && PRST != 5) || !CPOK () || CTXT () != Arg0) { Return (Zero) }
+    Local0 = Buffer (12) { 0x12,0,0,0x6C }
+    Local0 [1] = DerefOf (Arg0 [2])
+    Local0 [2] = DerefOf (Arg0 [5])
+    Local0 [4] = DerefOf (Arg0 [6])
+    Local0 [5] = DerefOf (Arg0 [7])
+    Local0 [6] = DerefOf (Arg0 [7])
+    Local0 [8] = DerefOf (Arg0 [8])
+    Local0 [9] = DerefOf (Arg0 [9])
+    Local0 [10] = DerefOf (Arg0 [54])
+    If (MARK () != Local0) { Return (Zero) }
+    Local1 = F1OC ()
+    If (SizeOf (Local1) != 60) { Return (Zero) }
+    Return (Mid (Local1, 0, 19) == Mid (Arg0, 5, 19) && !DerefOf (Local1 [19]) &&
+        Mid (Local1, 20, 31) == Mid (Arg0, 24, 31) && Mid (Local1, 51, 3) == Mid (Arg0, 2, 3) &&
+        FVOK (Local1, Zero) && \_SB.PC00.LPCB.EC0.XCIN == DerefOf (Arg0 [59]))
+}
+Method (LRDY, 1, Serialized)
+{
+    If (!LREF (Arg0) || !LCAP (Arg0)) { Return (Zero) }
+    Sleep (120)
+    If (!LCAP (Arg0)) { Return (Zero) }
+    Return (One)
+}
+Method (LBEG, 1, Serialized)
+{
+    If (!LRDY (Arg0)) { Return (Zero) }
+    Local0 = DerefOf (Arg0 [2])
+    Local1 = DerefOf (Arg0 [59])
+    Local2 = DerefOf (Arg0 [4]) | (DerefOf (Arg0 [56]) << 8)
+    Local3 = Mid (Arg0, 5, 50)
+    If (PAIR (One) != (0x2200 | Local0) || PAIR (Zero) != Local2 ||
+        SNAP () != Local3 || \_SB.INOU.ECRR (0xF10) || !CPOK () ||
+        \_SB.INOU.ECRR (0x741) != Local0 || \_SB.INOU.ECRR (0x7C6) != (Local2 & 255) ||
+        \_SB.PC00.LPCB.EC0.XCIN != Local1 || OWND || COWN || BOWN ||
+        BTRY != 0x100 || PSRC != 0xFF) { Return (Zero) }
+    If (!Local0) {
+        // Only the closed-gate case acquires a gate. Hand off its ownership
+        // to COWN after verifying that opening it changed nothing else.
+        If (!GATE (2 - Local1)) { If (OWND) { GATE (Zero) } Return (Zero) }
+        If (PAIR (Zero) != Local2 || SNAP () != Local3 || !CPOK () ||
+            \_SB.INOU.ECRR (0xF10) || \_SB.INOU.ECRR (0x741) != One ||
+            \_SB.INOU.ECRR (0x7C6) != (Local2 & 255) || \_SB.PC00.LPCB.EC0.XCIN != Local1) {
+            GATE (Zero)
+            Return (Zero)
+        }
+        OWND = Zero
+    }
+    CIMG = Local3
+    CSEL = DerefOf (Local3 [0])
+    CGAT = Local0
+    CRAM = Local2
+    PSRC = Local1
     COWN = One
     Return (One)
 }
@@ -398,7 +500,8 @@ Method (XFER, 3, Serialized)
     Local1 = DerefOf (Arg2 [4])
     Local2 = DerefOf (Arg2 [56])
     If ((Local1 != Zero && Local1 != 4) || DerefOf (Arg2 [55]) != Local1 ||
-        (Local2 != Zero && Local2 != 0x22) || (COWN && !Local1 && Local2)) { Return (Zero) }
+        (Local2 != Zero && Local2 != 0x22) ||
+        (COWN && !Local1 && Local2 && CRAM != 0x2204)) { Return (Zero) }
     Local3 = Buffer (12) { 0x12,1,0,0x6C }
     Local3 [2] = DerefOf (Arg2 [5])
     Local3 [4] = DerefOf (Arg2 [6])
@@ -437,12 +540,19 @@ Method (CCTX, 0, Serialized)
 }
 Method (CEND, 0, Serialized)
 {
-    If (BTRY != 0x100 || !CBOK () || \_SB.INOU.ECRR (0x7C6) != Zero || SNAP () != CIMG ||
-        \_SB.INOU.ECRR (0x751) != CSEL || PAIR (Zero) != Zero) { Return (Zero) }
+    If (BOWN || BTRY != 0x100 || !CBOK () || PAIR (Zero) != CRAM || PAIR (One) != 0x2201 ||
+        \_SB.INOU.ECRR (0x7C6) != (CRAM & 255) || SNAP () != CIMG ||
+        \_SB.INOU.ECRR (0x751) != CSEL || !CCHK ()) { Return (Zero) }
+    If (!CGAT) {
+        \_SB.INOU.ECRW (0x741, Zero)
+        If (\_SB.INOU.ECRR (0x741) != Zero || PAIR (One) != 0x2200) { Return (Zero) }
+    }
     COWN = Zero
     PSRC = 0xFF
     CSEL = 0x80
     CIMG = C80I
+    CGAT = One
+    CRAM = Zero
     Return (One)
 }
 #endif
@@ -453,7 +563,7 @@ Method (GATE, 1, Serialized)
     If ((Arg0 == One) || (Arg0 == 2)) {
         Local0 = One
         If (Arg0 == 2) { Local0 = Zero }
-        If (OWND || !CPOK () || \_SB.INOU.ECRR (0x741) != Zero || PAIR (One) != 0x2200 ||
+        If (OWND || COWN || !CPOK () || \_SB.INOU.ECRR (0x741) != Zero || PAIR (One) != 0x2200 ||
             \_SB.PC00.LPCB.EC0.XCIN != Local0) { Return (Zero) }
         PSRC = Local0
 #else
@@ -521,7 +631,8 @@ Method (FANB, 1, Serialized)
     If ((Local2 & 255) != Local1 || Local2 != PAIR (Zero)) { Return (Zero) }
     If (Local1 == 4) {
         If (Local0 != GMNG && Local0 != OFFC && Local0 != GLOW && Local0 != GMED &&
-            Local0 != OLOW && Local0 != OHIG) { Return (Zero) }
+            Local0 != OLOW && Local0 != OHIG &&
+            !(COWN && (CRAM & 255) == 4 && Local2 == CRAM && Local0 == CIMG)) { Return (Zero) }
     } Else {
         If (Local1 != Zero) { Return (Zero) }
         If (COWN) {

@@ -32,7 +32,7 @@ mock_kext_snapshot=$(printf '%s\n' \
 loaded_kext_summary=$(console_loaded_kext_diagnostics)
 for expected in \
     '来源=kmutil  bundle=local.mechrevo.F1Profile  version=0.9.6  UUID=0123456789ABCDEF0123456789ABCDEF' \
-    '本包预期 kext=0.9.27；本次实际加载版本=0.9.6。'; do
+    '本包预期 kext=0.9.29；本次实际加载版本=0.9.6。'; do
     [[ $loaded_kext_summary == *"$expected"* ]] || { echo "missing loaded kext evidence: $expected" >&2; exit 1; }
 done
 
@@ -278,6 +278,18 @@ reported_sample=$(make_report "$observed_a0_1e_28" "$observed_a0_1e_28" resident
     "$observed_a0_1e_28_mark" '' ec:0)
 reported_sample_diagnosis=$(console_diagnostics "$reported_sample")
 [[ $(console_diagnostics "${reported_sample/unrecognized-image-or-controls/blank-curve-no-restorable-power-pair}") == *'驱动已识别空曲线。采样时两项功耗没有匹配同一个原厂档位'* ]]
+default80_boot='126C01000080000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000012201'
+default80_wake="${default80_boot%01}00"
+default80_report=$(make_report "$default80_wake" "$default80_wake" resident-v3,console-v1 1 \
+    "$(printf '"F1BootScan" = "%s"\n"F1WakeScan" = "%s"' "$default80_boot" "$default80_wake")" \
+    1201806C0000000000000000)
+default80_old=$(console_diagnostics "${default80_report/unrecognized-image-or-controls/blank-curve-no-restorable-power-pair}")
+[[ $default80_old == *'启动时已是该空表'* && $default80_old == *'0:ready 是通知初值'* && $default80_old == *'RVER 28'* ]]
+default80_ready="${default80_report/unrecognized-image-or-controls/cold-start-ready}"$'\n"F1ConsoleColdStart" = 1'
+[[ $(console_diagnostics "$default80_ready") == *'可按需借用原控制门'* ]]
+[[ $(console_diagnostics "${default80_ready/%= 1/= \"1\"}") != *'可按需借用原控制门'* ]]
+[[ $(console_diagnostics "${default80_ready/F1BootScan/absent}") != *'启动时已是该空表'* ]]
+[[ $(console_diagnostics "${default80_ready/1201806C/1201806D}") != *'80/00/00 空表'* ]]
 zen_ready_report="${reported_sample/unrecognized-image-or-controls/cold-start-ready}"$'\n"F1ConsoleColdStart" = 1'
 [[ $(console_diagnostics "$zen_ready_report") == *'不是已应用 30 dB'* ]]
 [[ $(console_diagnostics "${zen_ready_report/%= 1/= \"1\"}") != *'不是已应用 30 dB'* ]]

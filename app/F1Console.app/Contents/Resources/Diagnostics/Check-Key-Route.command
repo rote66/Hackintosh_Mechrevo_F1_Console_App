@@ -8,6 +8,7 @@ PATCH_REPLACE=14375f513533005b220a14704f5344464f5344545e5e5e5e2e414d573046354243
 PWRB_090=449617eba93339f2674cd22f3ce48e53b6e84929f79a8b983624eefd6f271ca9
 PWRB_091_A=c73d9d4f93c4c53b8599fa424caada616c6651ebc0d83664b8ee839734824001
 PWRB_097=c73d9d4f93c4c53b8599fa424caada616c6651ebc0d83664b8ee839734824001
+PWRB_0928=7f1f5de66c774fc197e3b18eb2e168fb7f0ba638aa10fccffd6a33808765dcfc
 PROFILE_090=8ece79b508604e7ff98a64f55d3a64d38eecb3d2ecaf6e09746e3d0493531231
 PROFILE_091_B=092c7665d8dcc7a40308035192faefbe70bdad46d67148db34f3df69147a27db
 PROFILE_091_A=7d3e93e8591ddf5daeb6ce9fd2dbae5b57d91781d0c4862ed37731f08750fdc5
@@ -24,6 +25,8 @@ PROFILE_0917=0a34158e9e6889c634fb5b60e82129619d0cf3d396e7811234124b4b5b4d245f
 PROFILE_0924=2f45ffad25395f369600d29ff8eb117826e8d9a7b8d6aa10360f97e0a1a5695b
 PROFILE_0925=3a5080f15c6d73e252414f3fa379bd785cf5d00018a91f8e12402bde5e9fd15d
 PROFILE_0926=b486f25b04f2f18d9e62f6e9cf5976fe25e44b1b6a1040ee741259fa583758a1
+PROFILE_0928=da249af105f452aa6f1f4afbcc6f553628721d8162bbeaa663638f68fce300c3
+PROFILE_0929=359ba9c52bda4e5dcc32f4686bf0142dd2143e71a66f5dccc08af03660625fa2
 F12_MACRO=ffff027b00ff00410158
 F12_MAP=653037623d65306665
 RKAE=524b4145
@@ -114,6 +117,7 @@ if [[ $pwrb_count -eq 1 ]]; then
     case "$pwrb_hash" in
         "$PWRB_090") pwrb_kind='已知 0.9.0 删除前 / 0.9.1 B 共用版'; pwrb_macro_count=1; pwrb_map_count=1;;
         "$PWRB_091_A"|"$PWRB_097") pwrb_kind='已知 0.9.1 A / 0.9.7 共用哈希';;
+        "$PWRB_0928") pwrb_kind='已知 0.9.28 至 0.9.29 共用表（电源键映射不变）';;
         *) pwrb_kind='未知 SHA-256';;
     esac
     echo "PwrKey SSDT：唯一有效表；${pwrb_kind}；SHA-256=${pwrb_hash}"
@@ -142,6 +146,8 @@ if [[ $profile_count -eq 1 ]]; then
         "$PROFILE_0924") profile_kind='已知 0.9.24（RVER 25/OWIT）';;
         "$PROFILE_0925") profile_kind='已知 0.9.25（RVER 26/OSET）';;
         "$PROFILE_0926") profile_kind='已知 0.9.26 至 0.9.27 共用表（RVER 27/CBEG）';;
+        "$PROFILE_0928") profile_kind='已知 0.9.28（RVER 28/80 空表）';;
+        "$PROFILE_0929") profile_kind='已知 0.9.29（RVER 29/按需接管）';;
         *) profile_kind='未知 SHA-256';;
     esac
     echo "F5Prof SSDT：唯一有效表；${profile_kind}；SHA-256=${profile_hash}"

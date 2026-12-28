@@ -86,6 +86,22 @@ struct Tables {
         }
         return Mode::unknown;
     }
+    Mode defaultBlank(const Image &v) const {
+        return v==empty80?Mode::empty80:v==empty00?Mode::empty00:v==emptyA0?Mode::emptyA0:Mode::unknown;
+    }
+    bool restorableCold(const Image &v) const {
+        return defaultBlank(v)!=Mode::unknown || coldAnchor(v)!=Mode::unknown;
+    }
+    Mode curveAnchor(const Image &v) const {
+        // Both limits must either be defaults or match this exact OEM table.
+        const Mode profiles[]={Mode::office,Mode::gaming,Mode::zen20,Mode::zen40,Mode::perfLow,Mode::perfMed};
+        for (Mode m:profiles) {
+            Image ref=image(m);
+            if (!v.b[1] && !v.b[2]) ref.b[1]=ref.b[2]=0;
+            if (ref==v) return m;
+        }
+        return Mode::unknown;
+    }
     bool cleanColdContext(const Context &v,int supply) const {
         return (supply==0 || supply==1) && v.ac==supply && v.board==0x12 && v.cap==0x6c && v.paired() &&
             v.gate==1 && !v.protect && !v.ram && !v.ramHi && blankColdImage(v.image);
@@ -97,9 +113,15 @@ struct Tables {
         if (supply==1 && v.gate==1 && v.ram==0 && v.ramHi==0 && v.image==coldZen &&
             v.protect==0x10) return Mode::coldStart;
         if (v.protect!=0) return Mode::unknown;
-        if (cleanColdContext(v,supply) && coldAnchor(v.image)!=Mode::unknown)
+        if (cleanColdContext(v,supply) && restorableCold(v.image))
             return Mode::coldStart;
+        if (v.gate>1) return Mode::unknown;
+        // Additional origins need a fresh independent proof on demand. A
+        // retained curve with default limits is not an applied sub-profile.
+        if (v.ram==4 && (v.gate || (!v.image.b[1] && !v.image.b[2])) &&
+            curveAnchor(v.image)!=Mode::unknown) return Mode::coldStart;
         if (v.gate!=0) return Mode::unknown;
+        if (!v.ram && !v.ramHi && coldAnchor(v.image)!=Mode::unknown) return Mode::coldStart;
         if (v.ram==0 && v.image==empty80) return Mode::empty80;
         if (v.ram==0 && v.image==empty00) return Mode::empty00;
         if (v.ram==0 && v.ramLo==0 && v.ramHi==0 && v.image==emptyA0) return Mode::emptyA0;
@@ -121,7 +143,7 @@ struct Tables {
         }
         Image base=v.image;
         base.b[0]&=0xBF;
-        if (v.ram==0 && v.ramHi==0 && coldAnchor(base)!=Mode::unknown) return Mode::coldStart;
+        if (v.ram==0 && v.ramHi==0 && restorableCold(base)) return Mode::coldStart;
         if (v.ram!=4) return Mode::unknown;
         if (base==gaming) return Mode::gaming;
         if (base==office) return Mode::office;
@@ -251,6 +273,9 @@ template<class P> class Session {
         return p.borrowedMarks(x,tag);
     }
     bool oemReady() const {
+        // A retained enabled curve is not our last applied preset. Use
+        // checked CAS and live readback throughout these new leases.
+        if (borrowed && (original.ram || !original.gate)) return false;
         return !pending && !cleanup && shadow.ram==4 && t.borrowedMode(shadow)!=Mode::unknown;
     }
     static unsigned oemIndex(unsigned step) {
@@ -329,7 +354,8 @@ template<class P> class Session {
                 StageWitness after{};
                 if (!stageSample(actual,after,selectorTag,beforeEnable)) return fail("borrowed-selector-pair-unverified");
             } else if (!pairedProof(actual,selectorTag)) return fail("borrowed-selector-pair-unverified");
-            if (!dest && actual.ramHi!=0) return fail("borrowed-selector-pair-unverified");
+            if (!dest && actual.ramHi!=0 && !(original.ram && actual.ramHi==original.ramHi))
+                return fail("borrowed-selector-pair-unverified");
             expected.ramHi=actual.ramHi;
             if (!expected.matches(actual))
                 return fail("borrowed-selector-pair-unverified");
@@ -347,10 +373,13 @@ template<class P> class Session {
             (!sameCurrent() || !p.borrowedCheck())) return fail("borrowed-state-after-write");
         return true;
     }
-    bool move(Mode m,bool provenAtEntry=false,const char *finalTag=nullptr,bool ordinarySwitch=false) {
+    bool move(Mode m,bool provenAtEntry=false,const char *finalTag=nullptr,bool ordinarySwitch=false,
+              bool restoreDefaults=false) {
         if (m==Mode::coldStart) return restoreCold() && (!finalTag || prove(finalTag));
         auto dst=t.image(m);
         dst.b[0] |= shadow.image.b[0] & 0x40;
+        const Image ceiling=blank(m)?t.office:dst;
+        if (restoreDefaults) dst.b[1]=dst.b[2]=0;
         const Byte ram=blank(m)?0:4;
         const bool oemRows=ordinarySwitch && provenAtEntry && !borrowed && !cleanup && !pending &&
             ram==4 && shadow.ram==4 && t.borrowedMode(shadow)!=Mode::unknown;
@@ -358,7 +387,6 @@ template<class P> class Session {
         if (shadow.image==dst && shadow.ram==ram) return !finalTag || prove(finalTag);
         // Lower a known nonzero limit before changing cooling. Zero is the
         // firmware/default encoding, not a measured zero-watt limit.
-        const Image &ceiling=blank(m)?t.office:dst;
         const bool disabledAtEntry=ordinarySwitch && provenAtEntry && !borrowed && !pending && !cleanup &&
             !shadow.ram && ceiling.b[1]>=shadow.image.b[1] && ceiling.b[2]>=shadow.image.b[2];
         if (borrowed && !provenAtEntry && (ceiling.b[1]!=shadow.image.b[1] || ceiling.b[2]!=shadow.image.b[2]) &&
@@ -406,17 +434,27 @@ template<class P> class Session {
         }
         if (borrowed && !provedEnable && (dst.b[1]>shadow.image.b[1] || dst.b[2]>shadow.image.b[2]) &&
             !prove("F1BorrowedModeEnabled")) return fail("borrowed-power-enable-unverified");
-        if (!change(2,dst.b[2]) || !change(1,dst.b[1])) return false;
+        if (restoreDefaults) {
+            if (!prove("F1RetainedCurveEnabled") || !change(1,0) || !change(2,0)) return false;
+        } else if (!change(2,dst.b[2]) || !change(1,dst.b[1])) return false;
         if (finalTag) return prove(finalTag,ordinarySwitch);
         return sameCurrent() || fail("target-mismatch");
     }
     bool restoreCold() {
-        const Mode anchor=t.coldAnchor(original.image);
-        if (anchor==Mode::unknown) return fail("cold-origin-unverified");
         Image dst=original.image;
         dst.b[0] |= shadow.image.b[0]&0x40;
-        if (shadow.ram==0 && shadow.image==dst) return sameCurrent() || fail("cold-restore-noop-unverified");
+        const Mode defaults=t.defaultBlank(original.image);
+        const Mode anchor=original.ram?t.curveAnchor(original.image):t.coldAnchor(original.image);
+        if (defaults==Mode::unknown && anchor==Mode::unknown) return fail("cold-origin-unverified");
+        if (shadow.ram==original.ram && shadow.image==dst) return sameCurrent() || fail("cold-restore-noop-unverified");
         if (borrowed && !prove("F1BorrowedBeforeColdRestore")) return fail("cold-restore-boundary-unverified");
+        if (original.ram==4) {
+            // Restore the curve before returning to firmware limits. Do not
+            // temporarily apply the named preset's higher power limits.
+            return move(anchor,false,nullptr,false,!dst.b[1] && !dst.b[2]) &&
+                shadow.ram==4 && shadow.image==dst;
+        }
+        if (defaults!=Mode::unknown) return move(defaults);
         // Restore the original limits with a known active curve before disabling RAM.
         Image ceiling=t.image(anchor);
         ceiling.b[0]|=shadow.image.b[0]&0x40;
@@ -472,7 +510,7 @@ template<class P> class Session {
         if (!pending) return false;
         expected=possible; expected.ac=source;
         if (borrowed && possible.ram!=shadow.ram) {
-            if (!possible.ram && actual.ramHi!=0) return false;
+            if (!possible.ram && actual.ramHi!=0 && !(original.ram && actual.ramHi==original.ramHi)) return false;
             expected.ramHi=actual.ramHi; // matches() still requires a valid pair.
         }
         return expected.matches(actual);
@@ -532,13 +570,17 @@ public:
     bool captureVerified() const { return lastCaptureVerified; }
     bool coldOemProof(const Context &v) {
         if (v.protect==0x10) return v.image==t.coldZen && p.zenReady();
+        if (!v.gate || v.ram) return !v.protect && p.retainedOrigin(v,false);
         return !v.protect && p.wakeReady(v.image);
+    }
+    bool originMarks(const Context &v) {
+        return (!v.gate || v.ram)?p.borrowedMarks(v,"F1Cold"):p.coldMarks(v,"F1Cold");
     }
     bool coldCandidate(int supply=1) {
         Context candidate{};
         if (!two(candidate,"F1ColdA","F1ColdB") || !p.power() ||
             t.mode(candidate,supply)!=Mode::coldStart ||
-            !p.coldMarks(candidate,"F1Cold") || !coldOemProof(candidate)) {
+            !originMarks(candidate) || !coldOemProof(candidate)) {
             why="cold-start-shape-unverified";
             return false;
         }
@@ -555,8 +597,10 @@ public:
                 live.protect || !p.power() || p.aborted()) return fail("cold-start-lease-refused");
             original=live;
         } else if (!coldCandidate(supply)) return fail("cold-start-lease-refused");
-        if (original.protect || !p.coldLease(original.image)) return fail("cold-start-lease-refused");
+        if (original.protect || !((!original.gate || original.ram)?
+            p.retainedOrigin(original,true):p.coldLease(original.image))) return fail("cold-start-lease-refused");
         shadow=original; pending=cleanup=false; borrowed=true;
+        shadow.gate=shadow.gateLo=1;
         return true;
     }
     bool verifyBorrowed() {
@@ -566,8 +610,10 @@ public:
     }
     bool restoreBorrowed() {
         cleanup=true;
+        Context held=original;
+        held.gate=held.gateLo=1;
         const bool restored=verifyBorrowed() && move(Mode::coldStart) &&
-            prove("F1ColdRestored") && shadow.matches(original);
+            prove("F1ColdRestored") && shadow.matches(held);
         cleanup=false;
         return restored;
     }
@@ -583,7 +629,7 @@ public:
             if (ownedBoost && (base.image.b[0]&0x40)) base.image.b[0]^=0x40;
             else if (ownedBoost) { why="fan-override-changed"; return Mode::unknown; }
             Mode m=t.mode(base,supply);
-            if (m==Mode::coldStart && !p.coldMarks(base,"F1Cold")) {
+            if (m==Mode::coldStart && !originMarks(base)) {
                 why="cold-start-markers-unverified"; return Mode::unknown;
             }
             if (m==Mode::coldStart && !coldOemProof(base)) {

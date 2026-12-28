@@ -15,7 +15,7 @@ template<class P> class Resident {
     unsigned long long physicalStart=0;
     bool protectionRecoveryOpportunityUsed=false;
     bool protectionRecoveryUncertain=false;
-    bool zenRecoveryOffered=false;
+    bool zenRecoveryOffered=false, zenOriginEligible=false;
     bool initialSupplyChanged=false;
     bool bootSamplePending=true,wakeSamplePending=false;
     int initialSupply=-1;
@@ -143,7 +143,7 @@ template<class P> class Resident {
     }
     void confirmSleepRelease(int next) {
         Context fresh{},expected=tx.shadow;
-        if (!borrowedCold) expected.gate=expected.gateLo=0;
+        if (!borrowedCold || !tx.original.gate) expected.gate=expected.gateLo=0;
         if (next<0) { deferProfile(true); return; }
         if (!tx.two(fresh,nullptr,"F1Released")) {
             if (!deferProfile()) fail("release-readback-mismatch");
@@ -248,7 +248,7 @@ template<class P> class Resident {
         if (offered.image==tx.t.coldZen && offered.protect==0x10) {
             coldAvailable=false;
             if (supply!=1 || !zenRecoveryOffered) return false;
-            zenRecoveryOffered=false;
+            zenRecoveryOffered=zenOriginEligible=false;
             if (!tx.coldCandidate(supply) || !offered.matches(tx.original)) {
                 p.state("cold-start-shape-unverified"); return false;
             }
@@ -282,9 +282,13 @@ template<class P> class Resident {
             p.save(wakeSamplePending?"F1WakeScan":"F1BootScan",&tx.original);
             bootSamplePending=wakeSamplePending=false;
         }
-        const bool zenOrigin=tx.captureVerified() && tx.original.image==tx.t.coldZen &&
-            tx.original.protect==0x10 && tx.t.mode(tx.original,supply)==Mode::coldStart;
-        if (tx.captureVerified() && !zenOrigin) zenRecoveryOffered=false;
+        // A supply change or sleep invalidates the offer, not the identity
+        // of an untouched first AC origin. Only re-offer after a fresh scan
+        // on AC, with the full ZRDY proof. Never retry a recovery attempt.
+        const bool sameZen=tx.captureVerified() && tx.original.image==tx.t.coldZen &&
+            tx.original.protect==0x10 && tx.original.gate==1 && !tx.original.ram && !tx.original.ramHi;
+        if (tx.captureVerified() && !sameZen) zenOriginEligible=false;
+        zenRecoveryOffered=false;
         if (protectionRecoveryUncertain) {
             coldAvailable=false;
             p.state("protection-recovery-unconfirmed");
@@ -298,13 +302,13 @@ template<class P> class Resident {
             if (initialAcOrigin) {
                 protectionRecoveryOpportunityUsed=true;
                 // Keep the first exact origin eligible for a read-only telemetry retry.
-                zenRecoveryOffered=zenOrigin;
+                zenOriginEligible=sameZen;
             }
             else if (tx.original.protect==0x10 && m!=Mode::coldStart) {
                 protectionRecoveryOpportunityUsed=true;
                 protectionRecoveryState("refused");
             }
-            if (initialAcOrigin && tx.original.protect==0x10 && !zenOrigin && m!=Mode::coldStart) {
+            if (initialAcOrigin && tx.original.protect==0x10 && !sameZen && m!=Mode::coldStart) {
                 Context candidate{}; bool protectedObserved=false;
                 if (tx.protectionRecoveryCandidate(supply,candidate,protectedObserved)) {
                     protectionRecoveryState("attempted");
@@ -353,6 +357,7 @@ template<class P> class Resident {
             p.state(tx.reason()); return;
         }
         if (m==Mode::coldStart) {
+            zenRecoveryOffered=zenOriginEligible && sameZen && supply==1;
             if (borrowedCold && handoff) { fail("borrowed-state-not-resumed"); return; }
             if (tx.original.protect!=0 && !zenRecoveryOffered) {
                 coldAvailable=false; p.state("cold-start-lease-refused"); return;
@@ -423,10 +428,11 @@ public:
             if (fanOp==FanOp::console) fanOp=FanOp::observe;
             return ok;
         }
-        if (!on && !active && zenRecoveryOffered && coldAvailable && !fault) {
+        if (!on && !active && coldAvailable && !fault &&
+            (zenRecoveryOffered || !tx.original.gate || tx.original.ram)) {
             const Context offered=tx.original;
             if (p.power() && tx.coldCandidate(supply) && offered.matches(tx.original)) return true;
-            coldAvailable=zenRecoveryOffered=false;
+            coldAvailable=zenRecoveryOffered=zenOriginEligible=false;
             p.state("cold-start-shape-unverified");
             return false;
         }
@@ -528,7 +534,10 @@ public:
                 }
                 tx.shadow=fresh; tx.original.ac=fresh.ac;
                 if (!p.profileOwner(supply,true,boosted)) return;
-                const Mode resumed=tx.t.borrowedMode(tx.shadow);
+                Context held=tx.original;
+                held.gate=held.gateLo=1;
+                const Mode resumed=current==Mode::coldStart && held.matches(tx.shadow)?
+                    Mode::coldStart:tx.t.borrowedMode(tx.shadow);
                 if (resumed==Mode::unknown || !p.keys(seen,fanSeen)) { fail("borrowed-state-unconfirmed"); return; }
                 current=resumed; active=true; handoff=false; coldAvailable=true;
                 p.fanState(boosted?"on":"auto"); p.state(name(current));
@@ -584,10 +593,12 @@ public:
         tx.why="-"; tx.pending=tx.cleanup=false;
         if (!coldKeyPending) { physicalStart=now; p.notice("pending"); }
         coldKeyPending=false;
-        const bool gamingFamily=current==Mode::gaming || current==Mode::perfLow ||
+        const bool retained=current==Mode::coldStart && tx.original.ram==4;
+        const bool gamingFamily=(retained && tx.original.image.b[0]==0) ||
+            current==Mode::gaming || current==Mode::perfLow ||
             current==Mode::perfMed || current==Mode::perfHigh;
         Mode dest=gamingFamily?Mode::office:Mode::gaming;
-        if (!gamingFamily && (blank(current) || current==Mode::coldStart)) {
+        if (!gamingFamily && !retained && (blank(current) || current==Mode::coldStart)) {
             Byte savedFamily=0xff;
             if (p.savedFirmwareFamily(savedFamily))
                 dest=savedFamily==1?Mode::office:Mode::gaming;
@@ -616,6 +627,14 @@ public:
                 p.note("profile-not-applied-fan-unchanged"); p.notice("ready"); return;
             }
             if (restored && current!=origin) restored=select(origin);
+            if (restored && borrowedCold) {
+                // A fault latches this resident, so there may be no later
+                // suspend to relinquish the lease or close a gate we opened.
+                Context released{};
+                restored=tx.restoreBorrowed() && p.coldRelease() && p.releasedOwner() &&
+                    tx.two(released,nullptr,"F1Released") && tx.original.matches(released) &&
+                    p.borrowedMarks(released,"F1Released");
+            }
             fail(restored?"switch-failed-restored":"switch-failed-unconfirmed"); return;
         }
         finishPhysical();

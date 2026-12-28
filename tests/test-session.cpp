@@ -72,6 +72,7 @@ struct Mock {
     Mode initial;
     Context x{}, start{};
     Image borrowedOrigin{};
+    Byte restoreGate=1,restoreRam=0,restoreHigh=0;
     std::string phaseName, missed, corrupt, finalReason, badMarks;
     std::string lastState, lastNotice;
     unsigned notices=0;
@@ -242,7 +243,19 @@ struct Mock {
         if (flipColdBeforeLease) x.image.b[0]^=0x80;
         if (coldLeaseFailure || !(offered==borrowedOrigin) || x.protect!=0 ||
             x.gate!=1 || x.ram!=0 || !(x.image==borrowedOrigin) || x.ac!=bound || !power()) return false;
+        restoreGate=1; restoreRam=restoreHigh=0;
         amlSource=bound; coldOwner=true; return true;
+    }
+    bool retainedOrigin(const Context &v,bool acquire) {
+        if (!zenTelemetry || coldOwner || amlSource!=-1 || nonzeroF10 || noSnapshot ||
+            !power() || !x.matches(v) || v.ac!=bound || v.protect || v.gate>1) return false;
+        if (!acquire) return true;
+        ++coldStarts;
+        if (coldLeaseFailure || flipColdBeforeLease) return false;
+        restoreGate=v.gate; restoreRam=v.ram; restoreHigh=v.ramHi; borrowedOrigin=v.image;
+        if (!restoreGate && !gate(true)) { gate(false); return false; }
+        amlSource=bound; coldOwner=true;
+        return true;
     }
     bool borrowedCheck() {
         ++coldChecks;
@@ -263,7 +276,9 @@ struct Mock {
         ++coldReleases;
         int edge=releaseEdge; releaseEdge=0;
         if (edge==1) { flipSupply(); return false; }
-        if (coldReleaseFailure || !coldOwner || x.gate!=1 || x.ram!=0 || !(x.image==borrowedOrigin)) return false;
+        if (coldReleaseFailure || !coldOwner || x.gate!=1 || x.ram!=restoreRam ||
+            x.ramHi!=restoreHigh || !(x.image==borrowedOrigin)) return false;
+        if (!restoreGate && !gate(false)) return false;
         coldOwner=false; amlSource=-1;
         if (edge) flipSupply();
         return edge!=2;
@@ -346,7 +361,7 @@ struct Mock {
                        base==curve(t.zen30) || base==curve(t.zen40));
             }
             x.ram=x.ramLo=b;
-            if (coldOwner) x.ramHi=b?0x22:0;
+            if (coldOwner) x.ramHi=restoreRam?restoreHigh:(b?0x22:0);
             if (fault && loseReply && foreignOnPartialRam) x.image.b[20]^=1;
             if (fault && loseReply && invalidRamPairOnPartial) x.ramHi=0x55;
         } else {
@@ -391,6 +406,7 @@ static void bootMatrix(const Tables &t) {
         unsigned matches=0;
         for (auto &profile:full) matches+=profile.b[1]==a && profile.b[2]==b;
         assert(matches==unsigned(anchor!=Mode::unknown));
+        assert(t.restorableCold(origin)==(matches || (!a && !b)));
         if (matches) assert(t.image(anchor).b[1]==a && t.image(anchor).b[2]==b);
     }
     puts("PASS: all 196608 selector/power combinations; only the 18 restorable blank origins have an OEM anchor");
@@ -411,16 +427,22 @@ static void bootMatrix(const Tables &t) {
     for (auto v:images) for (int host:{0,1}) for (int ec:{0,1})
     for (int gate:{0,1,0x20,0x21}) for (int bypass:{0,0x10,0x80,0x90})
     for (int ram:{0,4}) for (int high:{0,0x22}) {
-        bool named=false;
-        for (auto p:full) if (v==p) named=true;
+        bool named=false,defaults=false;
+        for (auto p:full) {
+            if (v==p) named=true;
+            p.b[1]=p.b[2]=0;
+            if (v==p) defaults=true;
+        }
         const bool protectFix=host==1 && ec==1 && gate==0 && bypass==0x10 && ram==0 && high==0 && v==t.emptyA0;
         const bool arm=protectFix || (host==ec && !gate && !bypass &&
             ((ram==4 && named) || (!ram && (v==t.empty00 || v==t.empty80 || (!high && v==t.emptyA0)))));
         bool recoverable=false;
         for (auto p:full) for (Byte sel:{0,0x80,0xa0})
             if (v==Image{{sel,p.b[1],p.b[2]}}) recoverable=true;
-        const bool lease=host==ec && gate==1 && !ram && !high &&
-            ((!bypass && recoverable) || (host==1 && bypass==0x10 && v==t.coldZen));
+        const bool lease=host==ec && gate<=1 && (
+            (!bypass && ((!ram && !high && (recoverable || (gate && (v==t.empty80 || v==t.empty00 || v==t.emptyA0)))) ||
+                         (ram==4 && (defaults || (gate && named))))) ||
+            (host==1 && gate==1 && !ram && !high && bypass==0x10 && v==t.coldZen));
         Mock p(t,Mode::coldStart); p.zenTelemetry=true; p.borrowedOrigin=v; p.x.image=v;
         p.ac=host; p.x.ac=ec; p.x.gate=p.x.gateLo=gate; p.x.protect=bypass;
         p.x.ram=p.x.ramLo=ram; p.x.ramHi=high; p.start=p.x;
@@ -434,7 +456,149 @@ static void bootMatrix(const Tables &t) {
     printf("PASS: %u distinct boot cases (%zu images; %u ordinary, %u offered, %u refused without writes)\n",
            count,images.size(),ordinary,leases,count-ordinary-leases);
 }
+// Inventory, not another copy of the allowlist. Run the real resident with the
+// simulated port. Each operation starts with the same untouched EC image.
+static void auditOrigin(const Mock &seed,const char *curve) {
+    const Context &x=seed.x;
+    Mock p=seed;
+    Resident<Mock> r(p,p.t);
+    r.tick(0);
+    const auto boot=p.lastState;
+    const bool ready=r.verifiedActive() || r.coldStartAvailable();
+    r.tick(p.time+=31000);
+    const auto retry=p.lastState;
+    r.suspend();
+    r.tick(p.time+=1000);
+    const auto wake=p.lastState;
+    assert(p.logs.count("F1WakeScan"));
+
+    Mock edge=seed;
+    Resident<Mock> live(edge,edge.t);
+    live.tick(0);
+    edge.flipSupply(); live.tick(edge.time+=1000);
+    edge.flipSupply(); live.tick(edge.time+=1000);
+    live.tick(edge.time+=31000);
+
+    unsigned restored=0;
+    if (ready) {
+        for (Mode m:{Mode::perfLow,Mode::perfMed,Mode::perfHigh,Mode::zen20,Mode::zen30,Mode::zen40,Mode::unknown}) {
+            Mock q=seed;
+            Resident<Mock> run(q,q.t);
+            run.tick(0);
+            const bool ok=m==Mode::unknown ? run.consoleBoost(true) && run.boostEnabled() :
+                run.consoleProfile(m) && q.x.image==q.t.image(m) && q.x.ram==4;
+            run.suspend();
+            Context expected=x;
+            // Protection recovery is intentionally one-way.
+            if (q.recoveryWrites) expected.protect=0;
+            if (ok && q.x.matches(expected) && q.releasedOwner() && q.lastState=="paused") ++restored;
+            else fprintf(stderr,"Round trip failed: %s %02X/%02X/%02X gate=%u AC=%u hi=%02X protect=%02X target=%s state=%s\n",
+                         curve,x.image.b[0],x.image.b[1],x.image.b[2],x.gate,x.ac,x.ramHi,x.protect,
+                         m==Mode::unknown?"boost":name(m),q.lastState.c_str());
+        }
+    }
+    printf("%s,%02X,%02X,%02X,%02X,%s,%02X,%02X,%02X,%s,%s,%s,%s,%u,%u\n",
+           x.ac?"AC":"DC",x.gate,x.protect,x.ram,x.ramHi,curve,x.image.b[0],x.image.b[1],x.image.b[2],
+           boot.c_str(),retry.c_str(),wake.c_str(),edge.lastState.c_str(),restored,ready?7u:0u);
+    assert(!ready || restored==7);
+}
+static void auditOrigins(const Tables &t) {
+    const Mode profiles[]={Mode::perfLow,Mode::perfMed,Mode::perfHigh,Mode::zen20,Mode::zen30,Mode::zen40};
+    puts("supply,gate,protect,ram,ram_hi,curve,selector,pl1,pl2,boot,retry_31s,wake,supply_round_trip,restored,attempts");
+    for (Byte protect:{0,0x10}) for (Byte high:{0,0x22}) for (Byte ac:{1,0}) for (Byte gate:{0,1}) {
+        Mock seed(t,Mode::coldStart);
+        seed.zenTelemetry=true;
+        seed.x.protect=protect;
+        seed.x.ramHi=high;
+        seed.x.gate=seed.x.gateLo=gate;
+        seed.ac=ac!=0;
+        seed.x.ac=ac;
+        auto probe=[&](const Image &image,Mode curve) {
+            seed.x.ram=seed.x.ramLo=curve==Mode::unknown?0:4;
+            seed.x.image=seed.borrowedOrigin=image;
+            seed.start=seed.x;
+            auditOrigin(seed,curve==Mode::unknown?"blank":name(curve));
+        };
+        for (Byte selector:{0,0x80,0xa0}) {
+            probe(Image{{selector}},Mode::unknown);
+            for (auto m:profiles) {
+                const auto &v=t.image(m);
+                probe(Image{{selector,v.b[1],v.b[2]}},Mode::unknown);
+            }
+        }
+        for (auto m:profiles) {
+            Image v=t.image(m);
+            probe(v,m);
+            v.b[1]=v.b[2]=0;
+            probe(v,m);
+        }
+    }
+}
+static void testRetained(const Tables &t) {
+    unsigned boundaries=0;
+    for (int ac:{0,1}) for (int kind=0;kind<6;++kind) {
+        Mock seed(t,Mode::coldStart);
+        seed.zenTelemetry=true; seed.x.ac=ac; seed.ac=ac;
+        seed.x.gate=seed.x.gateLo=(kind==2 || kind==3)?0:1;
+        seed.x.ram=seed.x.ramLo=kind>=3?4:0;
+        seed.x.ramHi=kind==4?0x22:0;
+        Image v=kind==0?t.empty00:kind==1?t.emptyA0:kind==2?t.coldZen:kind==4?t.zen40:t.gaming;
+        if (kind==3 || kind==4) v.b[1]=v.b[2]=0;
+        seed.x.image=seed.borrowedOrigin=v; seed.start=seed.x;
+        const Mode target=v.b[0]?Mode::perfHigh:Mode::zen30;
+        Mock base=seed; Resident<Mock> live(base,t); live.tick(0);
+        assert(live.coldStartAvailable() && !base.arms && !base.coldStarts);
+        if (kind>=2) assert(live.consoleBoost(false) && !base.arms && !base.coldStarts);
+        assert(live.consoleProfile(target) && base.x.image==t.image(target));
+        const unsigned first=base.calls;
+        live.suspend();
+        assert(base.x.matches(seed.start) && base.releasedOwner() && base.lastState=="paused");
+        for (bool lost:{false,true}) {
+            Mock p=seed; Resident<Mock> r(p,t); r.tick(0);
+            p.failAt=1; p.loseReply=lost; ++p.n;
+            r.tick(p.time+=1000); r.tick(p.time+=1000);
+            assert(!r.takeAcceptedPhysicalF5() && p.lastState=="switch-failed-restored" &&
+                   p.x.matches(seed.start) && p.releasedOwner() && p.coldReleases==1);
+        }
+        for (unsigned i=1;i<=base.calls;++i) for (bool after:{true,false}) {
+            Mock p=seed; Resident<Mock> r(p,t); r.tick(0);
+            Context expected=seed.start;
+            if (i<=first) {
+                p.failAt=i; p.loseReply=after;
+                assert(!r.consoleProfile(target) && r.verifiedActive());
+                r.suspend();
+            } else {
+                assert(r.consoleProfile(target)); p.powerEdgeAt=i; p.edgeAfterWrite=after;
+                r.suspend(); r.tick(p.time+=1000); expected.ac^=1;
+            }
+            assert(p.x.matches(expected) && p.releasedOwner() && p.lastState=="paused" &&
+                   p.arms==unsigned(!seed.x.gate) && p.releases==p.arms);
+            ++boundaries;
+        }
+        for (bool drift:{false,true}) {
+            Mock p=seed; Resident<Mock> r(p,t); r.tick(0);
+            if (drift) {
+                p.x.image.b[30]^=1;
+                assert(!r.consoleProfile(target) && !p.arms && !p.calls && !p.coldStarts);
+                continue;
+            }
+            assert(r.consoleBoost(true));
+            ++p.n; r.tick(p.time+=1000);
+            assert(r.takeAcceptedPhysicalF5() && r.boostEnabled());
+            if (kind>=3) assert(!p.firmwareFamilyReads && r.profile()==(v.b[0]?Mode::gaming:Mode::office));
+            r.suspend(); assert(p.x.matches(seed.start) && p.releasedOwner());
+        }
+    }
+    printf("PASS: new leases, Fn+F5 under boost, stale origins, %u rollback and sleep power edges\n",boundaries);
+}
 int main(int argc,char **argv) {
+    if (argc==8 && !strcmp(argv[1],"--audit-origins")) {
+        Tables refs{};
+        refs.perfLow=parse(argv[2]); refs.perfMed=parse(argv[3]); refs.perfHigh=refs.gaming=parse(argv[4]);
+        refs.zen20=parse(argv[5]); refs.zen30=refs.office=parse(argv[6]); refs.zen40=parse(argv[7]);
+        auditOrigins(refs);
+        return 0;
+    }
     testAppGrant();
     testPad();
     assert(argc==9);
@@ -446,6 +610,7 @@ int main(int argc,char **argv) {
     t.zen30=t.office;
     t.zen40=parse("A02828363C4146494BFFFFFFFFFFFFFFFFFFFF2D394042484AFFFFFFFFFFFFFFFFFF00323C4664788C8C8C8C8C8C8C8C8C8C");
     bootMatrix(t);
+    testRetained(t);
     Mock actual(t,Mode::coldStart);
     assert(strlen(argv[3])==2*sizeof(actual.x));
     for (unsigned i=0;i<sizeof(actual.x);++i) {
@@ -982,6 +1147,71 @@ int main(int argc,char **argv) {
     }
     puts("PASS: 18 unprotected blank origins x six targets, boost and exact control restoration; unmatched pair read-only");
     {
+        const auto boot=parseContext("126C01000080000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000012201");
+        const auto wake=parseContext("126C01000080000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000012200");
+        const auto mark=parseMarkers("1201806C0000000000000000");
+        assert(boot.image==t.empty80 && wake.image==t.empty80 && mark.fullMatches(boot) && mark.fullMatches(wake));
+        auto start=[&](Mock &p,Resident<Mock> &r,bool battery) {
+            p.start=p.x=boot; p.borrowedOrigin=boot.image; p.zenTelemetry=true;
+            p.firmwareFamily=1;
+            r.tick(0); r.tick(3600000);
+            if (battery) {
+                r.suspend(); ++p.n; ++p.fn; p.flipSupply(); r.tick(3601000);
+                assert(p.logs.at("F1WakeScan").matches(wake));
+            }
+            assert(p.logs.at("F1BootScan").matches(boot) && r.coldStartAvailable() &&
+                   p.lastState=="cold-start-ready" && !r.verifiedActive() && !p.coldStarts &&
+                   !p.calls && !p.fanWrites && !p.arms && !p.releases && !p.recoveryCalls);
+        };
+        for (bool battery:{false,true}) for (unsigned op=0;op<9;++op) {
+            Mock p(t,Mode::coldStart); Resident<Mock> r(p,t); start(p,r,battery);
+            if (op<6) {
+                assert(r.consoleProfile(targets[op]) && p.x.image==t.image(targets[op]));
+                assert(r.consoleBoost(true));
+            } else if (op==6) assert(r.consoleBoost(true));
+            else {
+                if (op==7) ++p.fn; else ++p.n;
+                r.tick(3602000); r.tick(3602500);
+                assert(op==7?r.boostEnabled():(r.takeAcceptedPhysicalF5() && p.x.image==t.office));
+            }
+            r.suspend();
+            assert(p.x.matches(battery?wake:boot) && !p.coldOwner && p.coldReleases==1 &&
+                   !p.arms && !p.releases && !p.recoveryCalls && p.lastState=="paused");
+            if (op==6 || op==7) assert(!p.calls && p.fanWrites==2);
+            r.tick(3604000); assert(r.coldStartAvailable() && !r.verifiedActive());
+        }
+        // An interrupted first application must return to defaults, not invent
+        // an OEM power pair. Change supply at every step of the sleep restore.
+        Mock ref(t,Mode::coldStart); Resident<Mock> baseline(ref,t); start(ref,baseline,false);
+        assert(baseline.consoleProfile(Mode::perfHigh));
+        const unsigned first=ref.calls;
+        baseline.suspend();
+        for (bool after:{false,true}) for (unsigned i=1;i<=ref.calls;++i) {
+            Mock p(t,Mode::coldStart); Resident<Mock> r(p,t); start(p,r,false);
+            if (i<=first) {
+                p.failAt=i; p.loseReply=after;
+                assert(!r.consoleProfile(Mode::perfHigh) && r.verifiedActive() && p.x.matches(boot));
+                r.suspend();
+            } else {
+                assert(r.consoleProfile(Mode::perfHigh));
+                p.powerEdgeAt=i; p.edgeAfterWrite=after;
+                r.suspend(); r.tick(3605000);
+            }
+            assert(p.lastState=="paused" && p.x.matches(i<=first?boot:wake) && !p.coldOwner &&
+                   !p.arms && !p.releases && !p.recoveryCalls && p.coldReleases==1);
+        }
+        for (bool atRestore:{false,true}) {
+            Mock p(t,Mode::coldStart); Resident<Mock> r(p,t); start(p,r,true);
+            if (atRestore) assert(r.consoleProfile(Mode::perfHigh));
+            const auto writes=p.calls;
+            p.x.image.b[23]^=1;
+            if (atRestore) r.suspend();
+            else assert(!r.consoleProfile(Mode::perfHigh));
+            assert(!r.verifiedActive() && p.calls==writes && !p.releases && !p.coldReleases && p.x.gate==1);
+        }
+        printf("PASS: 80/00/00 AC boot and battery wake, six presets, boost, F4/F5, drift and %u failure/power edges\n",ref.calls*2);
+    }
+    {
         const auto capture=parseContext("126C010000A03C3C00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000012201");
         const auto mark=parseMarkers("1201A06C3C3C3C0000000000");
         assert(capture.image==t.coldA060 && mark.fullMatches(capture) && mark.coldMatches(capture.image));
@@ -1189,11 +1419,32 @@ int main(int argc,char **argv) {
             if (fault==3) z.recoveryRefuse=true;
             if (fault==4) z.x.image.b[24]^=1;
             if (fault==5) z.zenTelemetry=false;
-            if (fault==6) { z.ac=false; z.x.ac=0; live.tick(100); z.ac=true; z.x.ac=1; live.tick(200); }
+            if (fault==6) {
+                z.flipSupply(); live.tick(100);
+                // A different stable image, even on DC, revokes the original eligibility.
+                z.x.image.b[10]=1; live.tick(31000);
+                z.x.image.b[10]=0; z.flipSupply(); live.tick(32000);
+            }
             if (fault==7) { z.x.protect=0; z.x.image=t.coldStart00;
                 assert(!live.consoleBoost(false)); z.x=protectedBoot; }
             assert(!live.consoleProfile(Mode::perfHigh)); live.tick(31000); assert(!live.consoleBoost(true));
             assert(z.recoveryWrites==unsigned(fault<3) && !z.coldStarts && !z.calls && !z.arms && !z.releases);
+        }
+        for (bool sleep:{true,false}) {
+            Mock z(t,Mode::coldStart); z.x=z.start=protectedBoot; z.borrowedOrigin=z.x.image;
+            z.zenTelemetry=true; Resident<Mock> live(z,t); live.tick(0);
+            assert(live.coldStartAvailable());
+            if (sleep) live.suspend();
+            else {
+                z.flipSupply(); live.tick(500);
+                assert(!live.coldStartAvailable() && !live.consoleProfile(Mode::zen30));
+                z.flipSupply();
+            }
+            ++z.fn; ++z.n; live.tick(2000);
+            assert(live.coldStartAvailable() && !live.verifiedActive() && !z.recoveryCalls && !z.calls);
+            assert(live.consoleProfile(Mode::zen30) && z.recoveryWrites==1);
+            live.suspend(); z.x.protect=0x10; live.tick(4000);
+            assert(!live.coldStartAvailable() && z.recoveryWrites==1);
         }
         for (Mode dest:targets) {
             Mock seed(t,Mode::coldStart); seed.x=seed.start=protectedBoot; seed.borrowedOrigin=seed.x.image;
@@ -1585,7 +1836,7 @@ int main(int argc,char **argv) {
         switch (variant) {
         case 0: p.x.image.b[3]=1; break;
         case 1: p.x.ramHi=0x22; break;
-        case 2: p.x.gate=0; p.x.gateLo=0; break;
+        case 2: p.x.gate=0; p.x.gateLo=0; expectedReason="cold-start-oem-proof-unavailable"; break;
         case 3: p.x.protect=0x10; break;
         case 4: p.x.ac=0; expectedReason="power-source-mismatch"; break;
         case 5: p.x.cap=0x6b; expectedReason="board-or-capability"; break;

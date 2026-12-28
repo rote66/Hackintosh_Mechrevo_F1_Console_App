@@ -26,6 +26,8 @@ console_diagnostics() {
     local gmng='003C3C363C4146494B4D4F51FFFFFFFFFFFFFF2D394042484A4C4E50FFFFFFFFFFFF00323C4664788CA0AAC8C8C8C8C8C8C8'
     local known_cold_context='126C010000803C3C00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000012201'
     local known_cold_mark='1201806C3C3C3C0000000000'
+    local default80_ac="${known_cold_context/803C3C/800000}" boot_scan wake_scan
+    local default80_dc="${default80_ac%01}00"
     local known_cold_003c_context="${known_cold_context/126C01000080/126C01000000}"
     local a0_context='126C000000A0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000002201'
     local a0_battery_context="${a0_context%01}00"
@@ -65,7 +67,20 @@ console_diagnostics() {
         switch-recovery-owner-unconfirmed|switch-recovery-unconfirmed) echo '未能确认中断现场或恢复结果，已停用切档；不要反复按键。';;
         switch-failed-unconfirmed) echo '驱动已加载，但没有确认本次切档或回滚成功；先前 verified 的 Fn+F5 回执不属于这次失败的切换。';;
     esac
-    if [[ $state == blank-curve-no-restorable-power-pair ]]; then
+    if [[ $initial_a == "$initial_b" && ( $initial_a == "$default80_ac" || $initial_a == "$default80_dc" ) && $initial_rkbc == 1201806C0000000000000000 ]]; then
+        echo '最近扫描：控制门已开，80/00/00 空表。00/00 是固件默认编码，不代表实测 0 W，也不能据此推断子档。'
+        boot_scan=$(status_property "$report" F1BootScan || :)
+        wake_scan=$(status_property "$report" F1WakeScan || :)
+        if [[ $boot_scan == "$default80_ac" && $wake_scan == "$default80_dc" ]]; then
+            echo '启动首次有效扫描（接电）和最近唤醒首次有效扫描（电池）仅供电字节不同；启动时已是该空表。'
+        fi
+        if [[ $state == blank-curve-no-restorable-power-pair ]]; then
+            echo '当前驱动未接管。此起点需配套使用 F1Profile 0.9.28 和 SSDT-F1-PROFILE（RVER 28）或后续匹配版本。'
+        elif [[ $state == cold-start-ready && $cold_start == 1 ]]; then
+            echo '驱动已确认可按需借用原控制门；首次切档或开启强冷时复核，未自动选档。'
+        fi
+        if [[ $receipt == 0:ready ]]; then echo '0:ready 是通知初值；能否操作请看驱动状态和 F1ConsoleColdStart。'; fi
+    elif [[ $state == blank-curve-no-restorable-power-pair ]]; then
         echo '驱动已识别空曲线。采样时两项功耗没有匹配同一个原厂档位，不能保证切档后恢复，因此保持只读。'
     fi
     if [[ $hardware =~ (^|;)ec:([0-9]+)(;|$) ]]; then
@@ -104,7 +119,7 @@ console_diagnostics() {
         image=${initial_a:10:100}
         normalized="${image:0:2}3C3C${image:6}"
         if [[ ${initial_a:0:10} == 126C000004 && ${initial_a:110:10} == 0400002201 && ${image:2:4} == 0000 && $normalized == "$gmng" ]]; then
-            echo '本次 resident 扫描的 F1InitialA/B 相等；GMNG 镜像仅字节 1、2 不同（读到 00/00，已知值 3C/3C）。Session::mode 要求完整 50 字节精确匹配，因此这两字节解释了 unrecognized-image-or-controls。'
+            echo '本次 resident 扫描的 F1InitialA/B 相等；GMNG 镜像仅字节 1、2 不同（读到 00/00，已知值 3C/3C）。旧版 Session::mode 要求完整 50 字节精确匹配。0.9.29 和 RVER 29 起可独立核对这种起点；本次尚未就绪。'
             echo '字节 1、2 的 00 是固件默认编码，不代表实测 0 W；此状态没有提供写入来源证据。'
             if [[ $driver_capabilities == resident-v3,console-v1 && $console_abi == 1 && $typed_profile_readback == no && $rkbc_matches == yes ]]; then
                 echo '最近一次 EC 采样属于 Game Mode（性能模式）；具体子档位未确认。'
@@ -118,6 +133,14 @@ console_diagnostics() {
     if [[ $state == cold-start-ready ]]; then
         if [[ $cold_start == 1 ]]; then
             echo 'F1State=cold-start-ready 与数值型 F1ConsoleColdStart=1 均由当前驱动发布；准入来自该类型化令牌，不能由曲线前三字节推导。'
+            if [[ ${#initial_a} == 120 && $initial_a == "$initial_b" && $initial_a =~ ^126C0[01]000[04][[:xdigit:]]+$ ]]; then
+                if [[ ${initial_a:8:2} == 04 ]]; then
+                    echo '最近扫描保留了原厂曲线。借用结束时应还原原曲线和功耗编码；就绪不表示已应用子档。'
+                fi
+                if [[ ${initial_a:4:2} == 00 ]]; then
+                    echo '最近扫描时控制门关闭；按需接管时开门，核对还原后关回。'
+                fi
+            fi
             if [[ $initial_a == "$initial_b" && $initial_a == "${known_cold_context/126C010000803C3C/126C011000A01E28}" && $initial_rkbc == 1201A06C1E28280000000000 ]]; then
                 echo '接电开门的禅模式空表已通过启动核对，不是已应用 30 dB。首次选档或开启强冷时才恢复异常保护；只查看不会写入。'
             fi
@@ -241,10 +264,10 @@ console_loaded_kext_diagnostics() {
         return 0
     fi
     printf '来源=%s  bundle=local.mechrevo.F1Profile  version=%s  UUID=%s\n' "$source" "$version" "$uuid"
-    if [[ $version == 0.9.27 ]]; then
-        echo '本包预期 kext=0.9.27；本次加载版本号匹配。'
+    if [[ $version == 0.9.29 ]]; then
+        echo '本包预期 kext=0.9.29；本次加载版本号匹配。'
     else
-        echo "本包预期 kext=0.9.27；本次实际加载版本=${version}。"
+        echo "本包预期 kext=0.9.29；本次实际加载版本=${version}。"
     fi
     if [[ $uuid == unreported ]]; then
         echo '当前来源未提供可识别 UUID；不能用能力签名补作版本或二进制身份证明。'

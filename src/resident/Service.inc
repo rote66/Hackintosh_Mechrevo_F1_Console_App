@@ -264,7 +264,7 @@ public:
     bool start(IOService *provider) override {
         if (!IOService::start(provider) || !(dev=OSDynamicCast(IOACPIPlatformDevice,provider))) return false;
         UInt32 v=0;
-        if (!dsdt() || !integer("RVER",v) || v!=27 ||
+        if (!dsdt() || !integer("RVER",v) || v!=29 ||
             !block("GMNG",&tables.gaming,50) || !block("OFFC",&tables.office,50) ||
             !block("GLOW",&tables.perfLow,50) || !block("GMED",&tables.perfMed,50) ||
             !block("GMNG",&tables.perfHigh,50) || !block("OLOW",&tables.zen20,50) ||

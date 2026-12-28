@@ -157,6 +157,17 @@ public:
         unsigned args[]={image.b[0],image.b[1],image.b[2],unsigned(boundSource)};
         return power() && !aborted() && call("WRDY",args,4);
     }
+    bool retainedOrigin(const f1::Context &v,bool acquire) {
+        OSObject *arg=OSData::withBytes(&v,sizeof(v));
+        UInt32 result=0;
+        const auto probe=[&] {
+            return arg && power() && boundSource==v.ac && !aborted() &&
+                dev->evaluateInteger(acquire?"LBEG":"LRDY",&result,&arg,1)==kIOReturnSuccess && result==1;
+        };
+        const bool ok=acquire?measured(coldBegin,probe):probe();
+        OSSafeReleaseNULL(arg);
+        return ok;
+    }
     bool zenReady() { return power() && !aborted() && call("ZRDY",nullptr,0); }
     bool recoverZenProtection(UInt32 &result) {
         return power() && !aborted() && dev->evaluateInteger("ZREC",&result)==kIOReturnSuccess;
@@ -512,7 +523,7 @@ public:
         if (!IOService::start(p) || !(dev=OSDynamicCast(IOACPIPlatformDevice,p))) return false;
         UInt32 v=0;
 #ifdef F1_DUAL
-        const UInt32 expectedVersion=27;
+        const UInt32 expectedVersion=29;
 #else
         const UInt32 expectedVersion=8;
 #endif
